@@ -1,17 +1,22 @@
 # 99-firehd10-dl165-hotplug.rules — Auto-trigger a DRM HOTPLUG=1 event when
 # FireHD10-DL165 (17e9:02ee) attaches to Linux `udl.ko` on GNOME Wayland.
 #
-# Why this is needed:
-#   `udl.ko` has no hardware HPD interrupt, and GNOME/Mutter opens the new
-#   `/dev/dri/cardX` device immediately with a non-probing read before `udl`
-#   emits a `HOTPLUG=1` transition. Waiting ~2s for Mutter to attach `cardX`
-#   and toggling `status` (`off` -> `detect`) makes the DRM core fire a real
-#   `HOTPLUG=1` uevent so "FHD 10\" (FireHD10-USB)" appears automatically!
+# Why this is needed (and why `sleep 11` matters):
+#   Writing to `/sys/class/drm/cardX-VGA-Y/status` calls `fill_modes()`, which
+#   does NOT emit a `HOTPLUG=1` uevent immediately — it only sets
+#   `dev->mode_config.delayed_event = true`. The DRM core's
+#   `output_poll_execute()` drains `delayed_event` once every 10 seconds
+#   (`DRM_OUTPUT_POLL_PERIOD = 10 * HZ`).
+#
+#   Waiting 11 seconds between `off` and `detect` ensures Mutter sees the
+#   `disconnected` HOTPLUG=1 event on the first 10 s poll tick and the
+#   `connected` HOTPLUG=1 event on the next tick (~20 s total after plug-in),
+#   so "FHD 10\" (FireHD10-USB)" appears automatically in Display Settings.
 #
 # Install on Fedora/Linux:
-#   sudo cp scripts/99-firehd10-dl165-hotplug.rules /etc/udev/rules.d/
+#   sudo cp ~/Projects/FireTablet/usb-display-gadget/scripts/99-firehd10-dl165-hotplug.rules /etc/udev/rules.d/
 #   sudo udevadm control --reload-rules
 
 ACTION=="add", SUBSYSTEM=="drm", KERNEL=="card[0-9]*-VGA-*", \
   ATTRS{idVendor}=="17e9", ATTRS{idProduct}=="02ee", \
-  RUN+="/usr/bin/systemd-run --no-block --unit=dl165-hotplug-%k /bin/sh -c 'sleep 2; echo off > /sys/class/drm/%k/status; cat /sys/class/drm/%k/status >/dev/null; sleep 1.5; echo detect > /sys/class/drm/%k/status; cat /sys/class/drm/%k/status >/dev/null'"
+  RUN+="/usr/bin/systemd-run --no-block --unit=dl165-hotplug-%k /bin/sh -c 'sleep 1; echo off > /sys/class/drm/%k/status; sleep 11; echo detect > /sys/class/drm/%k/status'"
