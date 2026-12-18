@@ -251,3 +251,76 @@ Reference source: Linux kernel `drivers/gpu/drm/udl/` (`udl_drv.c`, `udl_main.c`
 ### Additional Future Work
 - **Phase 3 (Windows 11 native DisplayLink driver):** Reverse-engineer/implement the proprietary 9-byte `0xAF 0xE0` hardware Huffman table decoder (note: `dl165_proto.c` already skips `0xAF 0xE0`, `0xAF 0xA0`, and `0xAF 0x40` cleanly without losing stream sync).
 - **Dynamic resolution switching:** Test `1920×1200@30` alongside `1280×800@60` on a Linux host running `udl.ko`.
+
+---
+
+## 9. Phase 6: GUD (Generic USB Display) Support & Open-Source Release
+**Status: Planned (not yet implemented).**
+
+**Goal:** Add full device-side **GUD (Generic USB Display, `1d50:614d`)** support with **raw LZ4 block decompression** alongside the existing DisplayLink DL-165 (`udl`) backend, then add an MIT `LICENSE`, polish `README.md`, and publish the repository publicly.
+
+### Why GUD Complements DisplayLink DL-165 (`udl`)
+- **Zero kernel patches on modern Android (`4.14+`):** All GUD EP0 control requests use standard `USB_RECIP_INTERFACE` instead of `USB_RECIP_DEVICE`, so no `composite.c` / `f_fs.c` forwarding patch is needed.
+- **Dynamic Bulk OUT endpoint discovery:** Unlike `udl.ko` (which hardcodes `EP 1 OUT`), Linux `drm_gud` discovers the Bulk OUT endpoint dynamically — so GUD works even on `dummy_hcd` (`EP 2 OUT`) or composite USB configs alongside ADB.
+- **Native LZ4 compression:** Linux `5.13+` (`drivers/gpu/drm/gud/`) compresses dirty rectangles using `LZ4_compress_default()` (pure raw LZ4 block format, no frame header).
+- **Atomic dirty-rectangle transfers:** `GUD_REQ_SET_BUFFER` sends exact rectangle bounds and byte length before each bulk transfer, enabling tear-free immediate presentation on the Android Surface.
+- **Compatible with `suez`'s existing patched kernel:** Verified in `drivers/misc/mediatek/ssusb/mu3d/musb_gadget_ep0.c` — zero-length `ACKWAIT` requests (e.g., `SET_STATE_COMMIT`, `SET_CONNECTOR_FORCE_DETECT`) and deferred `MUSB_EP0_STAGE_RX` OUT packets are already handled properly.
+- **Tradeoff:** GUD is Linux-only (`5.13+`); DisplayLink DL-165 (`udl`) remains useful for older Linux hosts and potential future Windows/macOS compatibility.
+
+### Planned Modules & Wire Layout
+All new C code stays plain, idiomatic, heavily commented C11 (`-Wall -Wextra -Wpedantic`), with explicit little-endian serialization (no Linux `5.13+` kernel header dependency so Android NDK builds cleanly) and built inside the existing Podman containers (`dl165-core`, `dl165-android`).
+
+1. **`core/lz4_block.h` & `core/lz4_block.c`**
+   - Self-contained, zero-dependency, bounds-checked raw LZ4 block decompressor matching Linux `LZ4_compress_default()`.
+   - Returns exact decompressed byte count (`>= 0`) or `-1` on truncation, invalid offset (`offset == 0` or `offset > dst_pos`), integer overflow, or output overflow.
+   - Copies matches byte-by-byte when `offset < match_len` to handle overlapping RLE patterns (e.g., repeating a 2-byte RGB565 pixel with `offset == 2`).
+
+2. **`core/usbdisp_ipc.h`**
+   - Compact **28-byte** little-endian framed IPC header sent over `127.0.0.1:5565` in GUD mode (`magic = 0x31445547` / ASCII `"GUD1"`, `type: u16`, `flags: u16`, `x: u32`, `y: u32`, `width: u32`, `height: u32`, `payload_len: u32`).
+   - Packet types: `USBDISP_IPC_MODE (1)`, `USBDISP_IPC_RECT (2)`, `USBDISP_IPC_BLANK (3)`.
+   - Provides explicit LE `usbdisp_ipc_pack()` / `usbdisp_ipc_unpack()` helpers so `jni_bridge.c` auto-detects `"GUD1"` (framed GUD) vs raw `0xAF` (DL-165) from the first 4 bytes.
+
+3. **`core/gud_proto.h` & `core/gud_proto.c`**
+   - Exact byte-for-byte implementation of `include/drm/gud.h` control requests:
+     - **EP0 IN (`gud_proto_handle_ep0_in`):**
+       - `GUD_REQ_GET_STATUS (0x00)`: 1 byte (`proto->last_status`)
+       - `GUD_REQ_GET_DESCRIPTOR (0x01)`: **30 bytes** (`magic=0x1d50614d`, `version=1`, `flags=GUD_DISPLAY_FLAG_STATUS_ON_SET`, `compression=GUD_COMPRESSION_LZ4`, `max_buffer_size=4 MiB`, `320..2048 × 200..1280`)
+       - `GUD_REQ_GET_FORMATS (0x40)`: 1 byte (`GUD_PIXEL_FORMAT_RGB565 = 0x40`)
+       - `GUD_REQ_GET_PROPERTIES (0x41)`: 0 bytes (valid ZLP)
+       - `GUD_REQ_GET_CONNECTORS (0x50)`: **5 bytes** (`GUD_CONNECTOR_TYPE_PANEL = 0`, `flags = 0`)
+       - `GUD_REQ_GET_CONNECTOR_PROPERTIES (0x51)`: 0 bytes (`wValue == 0`)
+       - `GUD_REQ_GET_CONNECTOR_STATUS (0x54)`: 1 byte (`GUD_CONNECTOR_STATUS_CONNECTED = 0x01`)
+       - `GUD_REQ_GET_CONNECTOR_MODES (0x55)`: `num_modes × 24` bytes (preferred CVT-RB mode + secondary `1920×1200@60` or `1280×800@60`)
+       - `GUD_REQ_GET_CONNECTOR_EDID (0x56)`: 128-byte EDID generated via `dl165_edid_generate()`
+     - **EP0 OUT (`gud_proto_handle_ep0_out`):**
+       - `GUD_REQ_SET_CONNECTOR_FORCE_DETECT (0x53)`: 0 bytes
+       - `GUD_REQ_SET_BUFFER (0x60)`: **25 bytes** (`x, y, width, height, length, compression, compressed_length`) — bounds-checked against active framebuffer and `4 MiB` max; arms upcoming bulk transfer (`GUD_EVT_BUFFER_ARMED`)
+       - `GUD_REQ_SET_STATE_CHECK (0x61)`: **26+ bytes** (`mode:24, format:1, connector:1`, optional `N × 10` property bytes) — validates RGB565, connector 0, and dimensions
+       - `GUD_REQ_SET_STATE_COMMIT (0x62)`: 0 bytes — resizes `dl165_fb_t` (`GUD_EVT_MODE_CHANGED`)
+       - `GUD_REQ_SET_CONTROLLER_ENABLE (0x63)` & `GUD_REQ_SET_DISPLAY_ENABLE (0x64)`: 1 byte each — blanks & clears pixels when either is `0` (`GUD_EVT_BLANK_CHANGED`)
+   - **Shared rectangle applier (`gud_proto_apply_rect`):** validates rectangle bounds, decompresses LZ4 into a scratch buffer when needed, copies rows into `dl165_fb_t`, and updates the dirty rect.
+
+4. **Tests, Host Simulator & `dummy_hcd` Script**
+   - `CMakeLists.txt`: add `core/lz4_block.c` and `core/gud_proto.c` to `dl165_core`; add `test_gud_proto` (`ctest`) and `gud-host-sim` (when `libusb-1.0` is available).
+   - `tests/test_gud_proto.c`: unit tests for `lz4_block_decompress` (literals, back-references, overlapping RLE matches with `offset=1`/`offset=2`, extended lengths, corrupt/overflow inputs), all EP0 IN/OUT requests + `GET_STATUS`, and `gud_proto_apply_rect` (raw + LZ4, partial + full-screen).
+   - `tools/gud_host_sim.c`: `libusb-1.0` host simulator (default safe VID:PID `1d6b:0166`, optional `--lz4`) for end-to-end testing over `dummy_hcd`.
+   - `scripts/setup_dummy_gadget.sh`: add `--gud` (`1d50:614d`, loads `gud.ko`) and `--gud-test` (`1d6b:0166`).
+
+5. **Dual-Protocol Daemon (`daemon/dl165d.c`)**
+   - Add `--proto dl165|gud` (default `dl165`).
+   - In `gud` mode: skip `FUNCTIONFS_ALL_CTRL_RECIP` (use FS+HS V2 with V1 fallback), enlarge EP0 buffer to 4 KB, protect `gud_proto_t` and active bulk transfer state with a mutex, keep EP1 `read()` chunk size at **16 KB** (MediaTek MU3D 16-bit QMU safety), and forward complete transfers via the 28-byte `"GUD1"` IPC header (sending synthetic `MODE`/`BLANK` packets on connect, modeset, and `UNBIND`/`DISABLE`/`SUSPEND`).
+   - Guard `tcp_bridge_has_client` under `#ifdef __ANDROID__` to keep desktop builds warning-free.
+
+6. **Android App & Mode Switcher**
+   - `android-app/jni/CMakeLists.txt`: add `lz4_block.c` and `gud_proto.c`.
+   - `android-app/jni/jni_bridge.c`: peek the first 4 bytes on TCP connect — `"GUD1"` enters the framed GUD receiver loop (immediate tear-free `present_framebuffer()` per `RECT`, instant clear on `BLANK`, HUD `"GUD LIVE • WxH • fps • MiB/s"`), anything else falls through to the existing DL-165 `poll()` loop.
+   - `android-app/src/com/firehd10/dl165/MainActivity.java`: add a **GUD** mode button (`"gud"`, teal `0xDD00897B`) alongside **DL-165**, **Test**, and **ADB** (keeping `72 px` height at `y=48..120`).
+   - `daemon/dl165_ctl_srv.c` & `scripts/tablet/dl165_ctl.sh`: allowlist `"gud"`, detect `1d50:614d` as `"gud"`, and launch `dl165d --proto gud`. Also fix the minor `/*`-in-comment warning in `dl165_ctl_srv.c`.
+
+### Open-Source Release Checklist
+1. Add MIT `LICENSE` file.
+2. Polish `README.md` for public readers (GUD vs DL-165 comparison table, architecture diagram, Podman/Docker build & test guide, Fire HD 10 `suez` notes, generic rooted Android ConfigFS notes, and known host issues such as Fedora 45 Mutter multi-GPU hotplug).
+3. Verify git history contains no personal IPs, device serials, or private paths (already verified clean on current tree).
+4. Build and pass `ctest` (`dl165_proto_tests` + `gud_proto_tests`) and zero-warning ARM64 daemon + dual-ABI APK builds.
+5. Deploy to Fire HD 10 (`suez`) and verify live plug-and-play against Fedora's mainline `gud.ko` (checking `dmesg` for any `-EPIPE`/`-EIO`/`-EINVAL`).
+6. Commit & push, then flip GitHub repository visibility to public once live GUD testing is confirmed.
