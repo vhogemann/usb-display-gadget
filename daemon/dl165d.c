@@ -676,6 +676,18 @@ int main(int argc, char **argv)
         ssize_t n = read(ep0_fd, &ev, sizeof(ev));
         if (n < 0) {
             if (errno == EINTR) continue;
+            /*
+             * EIDRM means "the control request you were about to answer was
+             * cancelled" - the host reset or unplugged the cable in the
+             * middle of a transfer (e.g. while reading the EDID). FunctionFS
+             * clears this state as soon as we report it, so it is harmless:
+             * keep serving instead of exiting (exiting would unbind the UDC
+             * and make the tablet vanish from the host's USB bus).
+             */
+            if (errno == EIDRM) {
+                fprintf(stderr, "[dl165d] EP0 control request cancelled by host; continuing\n");
+                continue;
+            }
             fprintf(stderr, "[dl165d] EP0 read error: %s\n", strerror(errno));
             break;
         }
