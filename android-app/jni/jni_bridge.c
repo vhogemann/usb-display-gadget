@@ -278,9 +278,13 @@ static void *receiver_thread_main(void *arg)
 
             uint64_t now = monotonic_ms();
             if (now - last_stat_ms >= 1000ULL) {
-                double mbps = (double)bytes_this_sec / (1024.0 * 1024.0);
-                snprintf(msg, sizeof(msg), "DL-165 LIVE • %ux%u • %u fps • %.2f MiB/s",
-                         fb.width, fb.height, frames_this_sec, mbps);
+                if (fb.blanked) {
+                    snprintf(msg, sizeof(msg), "USB disconnected — waiting for host...");
+                } else {
+                    double mbps = (double)bytes_this_sec / (1024.0 * 1024.0);
+                    snprintf(msg, sizeof(msg), "DL-165 LIVE • %ux%u • %u fps • %.2f MiB/s",
+                             fb.width, fb.height, frames_this_sec, mbps);
+                }
                 set_status(msg);
                 frames_this_sec = 0;
                 bytes_this_sec = 0;
@@ -289,6 +293,16 @@ static void *receiver_thread_main(void *arg)
         }
 
         close(sock);
+
+        /* Clear the display to black when the stream closes (e.g. daemon stopped / USB ADB). */
+        if (fb.pixels && fb.width > 0U && fb.height > 0U) {
+            memset(fb.pixels, 0, (size_t)fb.width * (size_t)fb.height * sizeof(uint16_t));
+        }
+        fb.blanked = true;
+        if (g_state.window) {
+            present_framebuffer(g_state.window, &fb, &cur_win_w, &cur_win_h);
+        }
+        dl165_fb_reset_dirty(&fb);
 
         /* Pause briefly before reconnecting so we don't spin while host is idle. */
         if (g_state.running) {

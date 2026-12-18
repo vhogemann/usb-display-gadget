@@ -286,13 +286,15 @@ static void publish_fb_to_shm(dl165_shm_t *shm, dl165_fb_t *fb)
  * This lets the Android app run the EXACT same `core/dl165_proto.c` decoder!
  */
 typedef struct {
-    int            listen_fd;
-    int            client_fd;
-    uint16_t       port;
+    pthread_mutex_t lock;
+    int             listen_fd;
+    int             client_fd;
+    uint16_t        port;
 } tcp_bridge_t;
 
 static int tcp_bridge_init(tcp_bridge_t *br, uint16_t port)
 {
+    pthread_mutex_init(&br->lock, NULL);
     br->listen_fd = -1;
     br->client_fd = -1;
     br->port = port;
@@ -330,7 +332,8 @@ static int tcp_bridge_init(tcp_bridge_t *br, uint16_t port)
     return 0;
 }
 
-static void tcp_bridge_send_all(tcp_bridge_t *br, const uint8_t *data, size_t len)
+/* Caller must hold `br->lock`. */
+static void tcp_bridge_send_all_locked(tcp_bridge_t *br, const uint8_t *data, size_t len)
 {
     if (br->client_fd < 0 || len == 0) {
         return;
@@ -355,14 +358,42 @@ static void tcp_bridge_send_all(tcp_bridge_t *br, const uint8_t *data, size_t le
     }
 }
 
+static void tcp_bridge_send_all(tcp_bridge_t *br, const uint8_t *data, size_t len)
+{
+    pthread_mutex_lock(&br->lock);
+    tcp_bridge_send_all_locked(br, data, len);
+    pthread_mutex_unlock(&br->lock);
+}
+
+static bool tcp_bridge_has_client(tcp_bridge_t *br)
+{
+    pthread_mutex_lock(&br->lock);
+    bool attached = (br->client_fd >= 0);
+    pthread_mutex_unlock(&br->lock);
+    return attached;
+}
+
+/* Send a synthetic BLANKMODE register write to clear or unblank the Android client. */
+static void tcp_bridge_send_blank(tcp_bridge_t *br, bool blanked)
+{
+    uint8_t blank_pkt[] = {
+        DL165_MSG_BULK, DL165_CMD_WRITEREG, DL165_REG_BLANKMODE,
+        (uint8_t)(blanked ? 0x01U : 0x00U),
+    };
+    tcp_bridge_send_all(br, blank_pkt, sizeof(blank_pkt));
+}
+
 /* Accept a waiting client (non-blocking) and immediately replay current modeset. */
 static void tcp_bridge_poll_accept(tcp_bridge_t *br, const dl165_fb_t *fb)
 {
+    pthread_mutex_lock(&br->lock);
     if (br->listen_fd < 0 || br->client_fd >= 0) {
+        pthread_mutex_unlock(&br->lock);
         return;
     }
     int cfd = accept(br->listen_fd, NULL, NULL);
     if (cfd < 0) {
+        pthread_mutex_unlock(&br->lock);
         return;
     }
     int one = 1;
@@ -381,15 +412,19 @@ static void tcp_bridge_poll_accept(tcp_bridge_t *br, const dl165_fb_t *fb)
         DL165_MSG_BULK, DL165_CMD_WRITEREG, DL165_REG_BLANKMODE,   (uint8_t)(fb->blanked ? 1 : 0),
         DL165_MSG_BULK, DL165_CMD_WRITEREG, DL165_REG_VIDREG_LOCK, 0x00,
     };
-    tcp_bridge_send_all(br, mode_pkt, sizeof(mode_pkt));
+    tcp_bridge_send_all_locked(br, mode_pkt, sizeof(mode_pkt));
+    pthread_mutex_unlock(&br->lock);
 }
 
 static void tcp_bridge_close(tcp_bridge_t *br)
 {
+    pthread_mutex_lock(&br->lock);
     if (br->client_fd >= 0) close(br->client_fd);
     if (br->listen_fd >= 0) close(br->listen_fd);
     br->client_fd = -1;
     br->listen_fd = -1;
+    pthread_mutex_unlock(&br->lock);
+    pthread_mutex_destroy(&br->lock);
 }
 
 /* Shared context passed to the EP1 bulk reader thread. */
@@ -464,7 +499,7 @@ static void *ep1_reader_thread(void *arg)
          * control/modeset chunks (<= 256 bytes) so we still track width/height
          * for late-joining reconnects.
          */
-        if (ctx->bridge->client_fd < 0 || (size_t)n <= 256U) {
+        if (!tcp_bridge_has_client(ctx->bridge) || (size_t)n <= 256U) {
             dl165_proto_feed_bulk(ctx->proto, buf, (size_t)n);
         }
 #else
@@ -704,16 +739,52 @@ int main(int argc, char **argv)
             fprintf(stderr, "[dl165d] USB event: BIND\n");
             break;
         case FUNCTIONFS_UNBIND:
-            fprintf(stderr, "[dl165d] USB event: UNBIND\n");
+            fprintf(stderr, "[dl165d] USB event: UNBIND — clearing screen\n");
+            if (fb.pixels && fb.width > 0U && fb.height > 0U) {
+                memset(fb.pixels, 0, (size_t)fb.width * (size_t)fb.height * sizeof(uint16_t));
+            }
+            fb.blanked = true;
+            fb.has_dirty = true;
+            fb.dirty_x1 = 0U;
+            fb.dirty_y1 = 0U;
+            fb.dirty_x2 = fb.width;
+            fb.dirty_y2 = fb.height;
+            publish_fb_to_shm(shm, &fb);
+            tcp_bridge_send_blank(&bridge, true);
             break;
         case FUNCTIONFS_ENABLE:
             fprintf(stderr, "[dl165d] USB event: ENABLE (host configured interface!)\n");
+            fb.blanked = false;
+            publish_fb_to_shm(shm, &fb);
+            tcp_bridge_send_blank(&bridge, false);
             break;
         case FUNCTIONFS_DISABLE:
-            fprintf(stderr, "[dl165d] USB event: DISABLE\n");
+            fprintf(stderr, "[dl165d] USB event: DISABLE — clearing screen\n");
+            if (fb.pixels && fb.width > 0U && fb.height > 0U) {
+                memset(fb.pixels, 0, (size_t)fb.width * (size_t)fb.height * sizeof(uint16_t));
+            }
+            fb.blanked = true;
+            fb.has_dirty = true;
+            fb.dirty_x1 = 0U;
+            fb.dirty_y1 = 0U;
+            fb.dirty_x2 = fb.width;
+            fb.dirty_y2 = fb.height;
+            publish_fb_to_shm(shm, &fb);
+            tcp_bridge_send_blank(&bridge, true);
             break;
         case FUNCTIONFS_SUSPEND:
-            fprintf(stderr, "[dl165d] USB event: SUSPEND\n");
+            fprintf(stderr, "[dl165d] USB event: SUSPEND — clearing screen\n");
+            if (fb.pixels && fb.width > 0U && fb.height > 0U) {
+                memset(fb.pixels, 0, (size_t)fb.width * (size_t)fb.height * sizeof(uint16_t));
+            }
+            fb.blanked = true;
+            fb.has_dirty = true;
+            fb.dirty_x1 = 0U;
+            fb.dirty_y1 = 0U;
+            fb.dirty_x2 = fb.width;
+            fb.dirty_y2 = fb.height;
+            publish_fb_to_shm(shm, &fb);
+            tcp_bridge_send_blank(&bridge, true);
             break;
         case FUNCTIONFS_RESUME:
             fprintf(stderr, "[dl165d] USB event: RESUME\n");

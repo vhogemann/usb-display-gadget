@@ -146,8 +146,23 @@ static void test_modeset_and_rlx16(void)
     }
 
     assert(proto.unknown_opcodes == 0);
+
+    /* Verify BLANKMODE (0x1F) clears the framebuffer and marks it dirty. */
+    dl165_fb_reset_dirty(&fb);
+    const uint8_t blank_cmd[] = { 0xAF, 0x20, 0x1F, 0x01 };
+    dl165_proto_feed_bulk(&proto, blank_cmd, sizeof(blank_cmd));
+    assert(fb.blanked);
+    assert(fb.has_dirty);
+    assert(fb.pixels[0] == 0);
+
+    dl165_fb_reset_dirty(&fb);
+    const uint8_t unblank_cmd[] = { 0xAF, 0x20, 0x1F, 0x00 };
+    dl165_proto_feed_bulk(&proto, unblank_cmd, sizeof(unblank_cmd));
+    assert(!fb.blanked);
+    assert(fb.has_dirty);
+
     free(storage);
-    printf("[PASS] test_modeset_and_rlx16 (modeset, split-byte RLX16, COPY16)\n");
+    printf("[PASS] test_modeset_and_rlx16 (modeset, split-byte RLX16, COPY16, blank/unblank)\n");
 }
 
 int main(void)

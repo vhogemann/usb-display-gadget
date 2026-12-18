@@ -52,10 +52,26 @@ static void apply_register_write(dl165_proto_t *proto, uint8_t reg, uint8_t val)
                              ((uint32_t)proto->regs[DL165_REG_BASE16_ADDR0]);
         break;
 
-    case DL165_REG_BLANKMODE:
+    case DL165_REG_BLANKMODE: {
         /* 0x00 = display ON/visible; non-zero = blanked or powered down. */
-        proto->fb->blanked = (val != 0x00U);
+        bool want_blank = (val != 0x00U);
+        if (want_blank && proto->fb->pixels &&
+            proto->fb->width > 0U && proto->fb->height > 0U) {
+            /* Clear stored pixels so stale content cannot flash back on unblank. */
+            memset(proto->fb->pixels, 0,
+                   (size_t)proto->fb->width * (size_t)proto->fb->height * sizeof(uint16_t));
+        }
+        if (proto->fb->blanked != want_blank || want_blank) {
+            proto->fb->blanked = want_blank;
+            /* Mark the whole framebuffer dirty so renderers present the blanked frame right away. */
+            proto->fb->has_dirty = true;
+            proto->fb->dirty_x1 = 0U;
+            proto->fb->dirty_y1 = 0U;
+            proto->fb->dirty_x2 = proto->fb->width;
+            proto->fb->dirty_y2 = proto->fb->height;
+        }
         break;
+    }
 
     case DL165_REG_VIDREG_LOCK:
         /* When host locks video registers (val == 0x00), apply the new HxV mode. */
