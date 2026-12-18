@@ -1,0 +1,371 @@
+/*
+ * jni_bridge.c — Android NDK receiver & RGB565 Surface renderer for DL-165.
+ *
+ * Data flow inside Android:
+ *   1. Connects to the DisplayLink stream on `127.0.0.1:5565` (forwarded over
+ *      USB via `adb reverse tcp:5565 tcp:5565` in Phase 2, or a local Unix/TCP
+ *      socket from `dl165d` on the tablet in Phase 4).
+ *   2. Feeds raw `0xAF` DisplayLink bytes directly into our shared C11 decoder
+ *      (`core/dl165_proto.c`), which updates `dl165_fb_t` (little-endian RGB565).
+ *   3. Presents the decoded RGB565 framebuffer directly onto the Android
+ *      SurfaceView via `ANativeWindow_lock()` + row memcpy + `unlockAndPost()`.
+ *      Android's SurfaceFlinger hardware-scales the RGB565 buffer (e.g. 1280x800)
+ *      to fill the 1920x1200 tablet panel automatically with zero GLES shader
+ *      overhead!
+ */
+
+#include <android/log.h>
+#include <android/native_window.h>
+#include <android/native_window_jni.h>
+#include <arpa/inet.h>
+#include <errno.h>
+#include <jni.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "dl165_proto.h"
+#include "framebuffer.h"
+
+#define LOG_TAG "DL165Android"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  LOG_TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+typedef struct {
+    pthread_mutex_t lock;
+    pthread_t       thread;
+    bool            running;
+    bool            thread_started;
+
+    ANativeWindow  *window;
+    char            host[64];
+    int             port;
+
+    /* Live status string shown in MainActivity's top-left HUD pill. */
+    char            status_text[160];
+} receiver_state_t;
+
+static receiver_state_t g_state = {
+    .lock = PTHREAD_MUTEX_INITIALIZER,
+    .running = false,
+    .thread_started = false,
+    .window = NULL,
+    .status_text = "Idle",
+};
+
+static uint64_t monotonic_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static void set_status(const char *msg)
+{
+    pthread_mutex_lock(&g_state.lock);
+    snprintf(g_state.status_text, sizeof(g_state.status_text), "%s", msg);
+    pthread_mutex_unlock(&g_state.lock);
+}
+
+/*
+ * Blit our decoded RGB565 framebuffer into the Android Surface.
+ *
+ * `ANativeWindow_Buffer.stride` may be wider than `fb->width` for GPU row
+ * alignment, so we copy row-by-row (`height` rows of `width * 2` bytes).
+ */
+static void present_framebuffer(ANativeWindow *win,
+                                const dl165_fb_t *fb,
+                                uint32_t *cur_win_w,
+                                uint32_t *cur_win_h)
+{
+    if (!win || fb->width == 0 || fb->height == 0) {
+        return;
+    }
+
+    if (fb->width != *cur_win_w || fb->height != *cur_win_h) {
+        /* Tell Android our buffer resolution & RGB565 pixel format. */
+        int rc = ANativeWindow_setBuffersGeometry(win,
+                                                  (int32_t)fb->width,
+                                                  (int32_t)fb->height,
+                                                  WINDOW_FORMAT_RGB_565);
+        if (rc != 0) {
+            LOGE("ANativeWindow_setBuffersGeometry(%ux%u) failed: %d",
+                 fb->width, fb->height, rc);
+            return;
+        }
+        *cur_win_w = fb->width;
+        *cur_win_h = fb->height;
+        LOGI("Configured ANativeWindow geometry: %ux%u RGB565", fb->width, fb->height);
+    }
+
+    ANativeWindow_Buffer out;
+    if (ANativeWindow_lock(win, &out, NULL) != 0) {
+        return;
+    }
+
+    uint16_t *dst = (uint16_t *)out.bits;
+    const uint32_t copy_w = (fb->width  < (uint32_t)out.width)  ? fb->width  : (uint32_t)out.width;
+    const uint32_t copy_h = (fb->height < (uint32_t)out.height) ? fb->height : (uint32_t)out.height;
+
+    if (fb->blanked) {
+        for (uint32_t y = 0; y < copy_h; y++) {
+            memset(&dst[(size_t)y * (size_t)out.stride], 0, (size_t)copy_w * sizeof(uint16_t));
+        }
+    } else {
+        for (uint32_t y = 0; y < copy_h; y++) {
+            memcpy(&dst[(size_t)y * (size_t)out.stride],
+                   &fb->pixels[(size_t)y * (size_t)fb->width],
+                   (size_t)copy_w * sizeof(uint16_t));
+        }
+    }
+
+    ANativeWindow_unlockAndPost(win);
+}
+
+/* Open a TCP connection to `host:port` with a 1-second receive timeout. */
+static int connect_tcp(const char *host, int port)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return -1;
+    }
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)port);
+    if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
+        close(fd);
+        return -1;
+    }
+
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+
+    int one = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+    /* 500 ms recv timeout so our thread notices shutdown quickly. */
+    struct timeval tv = {0, 500000};
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    return fd;
+}
+
+static void *receiver_thread_main(void *arg)
+{
+    (void)arg;
+    LOGI("Receiver thread started (%s:%d)", g_state.host, g_state.port);
+
+    const size_t pixel_cap = (size_t)DL165_MAX_WIDTH * (size_t)DL165_MAX_HEIGHT;
+    uint16_t *pixel_mem = calloc(pixel_cap, sizeof(uint16_t));
+    const size_t rx_cap = 64U * 1024U;
+    uint8_t *rx_buf = malloc(rx_cap);
+
+    if (!pixel_mem || !rx_buf) {
+        LOGE("Failed to allocate framebuffer/rx memory");
+        free(pixel_mem);
+        free(rx_buf);
+        set_status("Error: out of memory");
+        return NULL;
+    }
+
+    dl165_fb_t fb;
+    dl165_fb_init(&fb, pixel_mem, pixel_cap, 1280, 800);
+
+    dl165_proto_t proto;
+    dl165_proto_init(&proto, &fb, 1280, 800, 60);
+
+    uint32_t cur_win_w = 0;
+    uint32_t cur_win_h = 0;
+
+    while (g_state.running) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "Waiting for DL-165 stream on %s:%d...",
+                 g_state.host, g_state.port);
+        set_status(msg);
+
+        int sock = connect_tcp(g_state.host, g_state.port);
+        if (sock < 0) {
+            struct timespec ts = {0, 500 * 1000 * 1000}; /* retry every 500 ms */
+            nanosleep(&ts, NULL);
+            continue;
+        }
+
+        LOGI("Connected to DL-165 stream at %s:%d!", g_state.host, g_state.port);
+        set_status("Connected — waiting for first frame...");
+
+        uint64_t last_present_ms = monotonic_ms();
+        uint64_t last_stat_ms = last_present_ms;
+        uint32_t frames_this_sec = 0;
+        uint64_t bytes_this_sec = 0;
+
+        /*
+         * Tear-free frame coalescing using `poll()`:
+         *
+         * DisplayLink streams a frame across multiple 16 KB USB chunks over
+         * ~1-4 ms, followed by a quiet gap until the next frame. If we called
+         * `present_framebuffer()` on the very first chunk of a frame, Android
+         * would display a half-updated image (tearing partway down the screen).
+         *
+         * Instead:
+         *   - While `fb.has_dirty` is false, wait up to 500 ms for data.
+         *   - Once dirty pixels start arriving, keep draining chunks as long
+         *     as more bytes arrive within 3 ms (coalescing the full frame).
+         *   - Present the complete frame as soon as EITHER:
+         *       1) `fb.dirty_y2 >= fb.height` (the bottom scanline arrived),
+         *       2) 3 ms elapse with no further chunks (end of dirty burst), or
+         *       3) 33 ms have elapsed since the last present (~30 fps floor).
+         */
+        struct pollfd pfd;
+        pfd.fd = sock;
+        pfd.events = POLLIN;
+
+        while (g_state.running) {
+            int timeout_ms = fb.has_dirty ? 3 : 500;
+            int prc = poll(&pfd, 1, timeout_ms);
+            if (prc < 0) {
+                if (errno == EINTR) continue;
+                LOGI("Stream poll error: %s", strerror(errno));
+                break;
+            }
+
+            if (prc == 0) {
+                /* Quiet gap after a burst (or 500 ms idle): flush pending frame now. */
+                if (fb.has_dirty) {
+                    present_framebuffer(g_state.window, &fb, &cur_win_w, &cur_win_h);
+                    dl165_fb_reset_dirty(&fb);
+                    last_present_ms = monotonic_ms();
+                    frames_this_sec++;
+                }
+            } else {
+                ssize_t n = recv(sock, rx_buf, rx_cap, 0);
+                if (n < 0) {
+                    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                        continue;
+                    }
+                    LOGI("Stream recv error: %s", strerror(errno));
+                    break;
+                }
+                if (n == 0) {
+                    LOGI("Stream closed by host");
+                    break;
+                }
+
+                bytes_this_sec += (uint64_t)n;
+                dl165_proto_feed_bulk(&proto, rx_buf, (size_t)n);
+
+                uint64_t now = monotonic_ms();
+                bool hit_bottom = fb.has_dirty && (fb.dirty_y2 >= fb.height);
+                bool overdue    = fb.has_dirty && (now - last_present_ms >= 33ULL);
+                if (hit_bottom || overdue) {
+                    present_framebuffer(g_state.window, &fb, &cur_win_w, &cur_win_h);
+                    dl165_fb_reset_dirty(&fb);
+                    last_present_ms = now;
+                    frames_this_sec++;
+                }
+            }
+
+            uint64_t now = monotonic_ms();
+            if (now - last_stat_ms >= 1000ULL) {
+                double mbps = (double)bytes_this_sec / (1024.0 * 1024.0);
+                snprintf(msg, sizeof(msg), "DL-165 LIVE • %ux%u • %u fps • %.2f MiB/s",
+                         fb.width, fb.height, frames_this_sec, mbps);
+                set_status(msg);
+                frames_this_sec = 0;
+                bytes_this_sec = 0;
+                last_stat_ms = now;
+            }
+        }
+
+        close(sock);
+
+        /* Pause briefly before reconnecting so we don't spin while host is idle. */
+        if (g_state.running) {
+            struct timespec ts = {0, 500 * 1000 * 1000};
+            nanosleep(&ts, NULL);
+        }
+    }
+
+    free(rx_buf);
+    free(pixel_mem);
+    LOGI("Receiver thread stopped.");
+    return NULL;
+}
+
+JNIEXPORT void JNICALL
+Java_com_firehd10_dl165_MainActivity_nativeStart(JNIEnv *env, jobject thiz,
+                                                 jobject surface, jstring host_j, jint port)
+{
+    (void)thiz;
+
+    /* Stop any previous session cleanly before starting a new one. */
+    if (g_state.thread_started) {
+        g_state.running = false;
+        pthread_join(g_state.thread, NULL);
+        g_state.thread_started = false;
+    }
+    if (g_state.window) {
+        ANativeWindow_release(g_state.window);
+        g_state.window = NULL;
+    }
+
+    g_state.window = ANativeWindow_fromSurface(env, surface);
+    if (!g_state.window) {
+        LOGE("ANativeWindow_fromSurface returned NULL");
+        return;
+    }
+
+    const char *host_utf = (*env)->GetStringUTFChars(env, host_j, NULL);
+    snprintf(g_state.host, sizeof(g_state.host), "%s", host_utf ? host_utf : "127.0.0.1");
+    if (host_utf) {
+        (*env)->ReleaseStringUTFChars(env, host_j, host_utf);
+    }
+    g_state.port = (int)port;
+
+    g_state.running = true;
+    if (pthread_create(&g_state.thread, NULL, receiver_thread_main, NULL) == 0) {
+        g_state.thread_started = true;
+    } else {
+        LOGE("pthread_create failed");
+        g_state.running = false;
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_firehd10_dl165_MainActivity_nativeStop(JNIEnv *env, jobject thiz)
+{
+    (void)env;
+    (void)thiz;
+
+    if (g_state.thread_started) {
+        g_state.running = false;
+        pthread_join(g_state.thread, NULL);
+        g_state.thread_started = false;
+    }
+    if (g_state.window) {
+        ANativeWindow_release(g_state.window);
+        g_state.window = NULL;
+    }
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_firehd10_dl165_MainActivity_nativeGetStatus(JNIEnv *env, jobject thiz)
+{
+    (void)thiz;
+    char copy[160];
+    pthread_mutex_lock(&g_state.lock);
+    snprintf(copy, sizeof(copy), "%s", g_state.status_text);
+    pthread_mutex_unlock(&g_state.lock);
+    return (*env)->NewStringUTF(env, copy);
+}

@@ -1,0 +1,17 @@
+# 99-firehd10-dl165-hotplug.rules — Auto-trigger a DRM HOTPLUG=1 event when
+# FireHD10-DL165 (17e9:02ee) attaches to Linux `udl.ko` on GNOME Wayland.
+#
+# Why this is needed:
+#   `udl.ko` has no hardware HPD interrupt, and GNOME/Mutter opens the new
+#   `/dev/dri/cardX` device immediately with a non-probing read before `udl`
+#   emits a `HOTPLUG=1` transition. Waiting ~2s for Mutter to attach `cardX`
+#   and toggling `status` (`off` -> `detect`) makes the DRM core fire a real
+#   `HOTPLUG=1` uevent so "FHD 10\" (FireHD10-USB)" appears automatically!
+#
+# Install on Fedora/Linux:
+#   sudo cp scripts/99-firehd10-dl165-hotplug.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules
+
+ACTION=="add", SUBSYSTEM=="drm", KERNEL=="card[0-9]*-VGA-*", \
+  ATTRS{idVendor}=="17e9", ATTRS{idProduct}=="02ee", \
+  RUN+="/usr/bin/systemd-run --no-block --unit=dl165-hotplug-%k /bin/sh -c 'sleep 2; echo off > /sys/class/drm/%k/status; sleep 0.5; echo detect > /sys/class/drm/%k/status'"

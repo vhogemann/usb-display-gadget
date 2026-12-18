@@ -1,0 +1,66 @@
+# USB Display Gadget (`FireHD10-DL165`)
+
+Emulates a plug-and-play **DisplayLink DL-165 (`udl`)** USB 2.0 display adapter using Linux USB **FunctionFS** and a lightweight Android NDK RGB565 renderer, targeting the **Amazon Fire HD 10 (2017 / `suez`)** running LineageOS 18.1.
+
+## Project Documentation
+- [PLAN.md](PLAN.md) — Full phased implementation plan, progress log, DL-165 USB protocol breakdown, architecture, and risk mitigations.
+- [Dockerfile](Dockerfile) — Portable multi-stage OCI build/test environment (`core-dev`, `android-dev`, `kernel-dev`) compatible with both **Podman** and **Docker**.
+- [../STATUS.md](../STATUS.md) — Fire HD 10 (`suez`) hardware, recovery, and OS setup baseline.
+
+## Current Status
+- **Phase 0 (Portable Containers):** Done (`dl165-core`, `dl165-android`, and `dl165-kernel` with **Linaro GCC 6.3.1**).
+- **Phase 1 (Host Virtual USB Loopback):** Done (unit tests passing; verified real USB `dummy_hcd` → FunctionFS → `dl165d` → SDL2 preview).
+- **Phase 2 (Android 11 NDK Receiver):** Done (`77 KB` dual-ABI APK with tear-free `poll()` frame coalescing and one-tap USB mode toggle HUD).
+- **Phase 4 (`suez` 3.18.140 Hardware Bring-Up):** **DONE & VERIFIED ON REAL FIRE HD 10!**
+  - Patched `Long0823-1/kernel_amazon_suez` (`3.18.140+`, 53-line 3-file patch in `kernel-suez/0001-usb-gadget-dl165-ep0-forwarding.patch`): forwards `USB_RECIP_DEVICE` (`0x12`, `0x02` EDID, `0x5F` vendor desc) for `dl165` FunctionFS and fixes the MediaTek MT8173 `musb-mtu3d` deferred EP0 OUT FIFO stall race (`musb_gadget_ep0.c`).
+  - Fixed MediaTek MU3D QMU 16-bit RX GPD length wrap by using a 16 KB (`16384`-byte) EP1 bulk read buffer in `dl165d` (`3.3%` CPU, `3.6 MB` RAM, 0 DMA errors).
+  - Installed persistently on tablet (`/vendor/bin/dl165d`, `/vendor/bin/dl165_ctl_srv`, `/vendor/bin/dl165_ctl.sh`, `/vendor/etc/init/dl165.rc`) with one-tap **USB Display (`17e9:02ee`)**, **Test Mode (`1d6b:0165`)**, and **USB ADB (`1949:0288`)** buttons right inside the app!
+
+## Quickstart Commands
+
+### 0. Standalone Use on Real Fire HD 10 (No ADB Needed!)
+1. Open the **DL-165 USB Display** app on the Fire HD 10.
+2. Tap **USB Display** (for real plug-and-play `17e9:02ee` on any stock Linux PC running `udl.ko`), **Test Mode** (`1d6b:0165` for `sudo ./build/dl165-host-sim`), or **USB ADB** (`1949:0288` to restore normal ADB).
+3. Tap anywhere on the screen to hide/show the top HUD for pure fullscreen monitor mode.
+
+### 1. Build Native Host Tools & Run Unit Tests (in `dl165-core`)
+```bash
+./scripts/dev-shell.sh core
+# inside container:
+cmake -B build -G Ninja && cmake --build build && ctest --test-dir build --output-on-failure
+```
+
+### 2. Run Virtual USB DisplayLink Stream (Host Terminals 1 & 2)
+```bash
+# Terminal 1 — Start virtual USB gadget + daemon with TCP raw-stream bridge:
+sudo ./scripts/setup_dummy_gadget.sh
+sudo ./build/dl165d \
+  --ffs /dev/usb-ffs/dl165 \
+  --udc-file /sys/kernel/config/usb_gadget/dl165/UDC \
+  --udc dummy_udc.0 \
+  --tcp-port 5565
+
+# Terminal 2 — Stream animated RLX16 DisplayLink frames over virtual USB:
+sudo ./build/dl165-host-sim
+
+# Cleanup when finished:
+sudo ./scripts/teardown_dummy_gadget.sh
+```
+
+### 3. View Output (Pick Any One)
+- **Host SDL2 Preview:** `./scripts/dev-shell.sh core` → `./build/dl165-preview`
+- **Android 11 Emulator (`suez_api30`):** `./scripts/dev-shell.sh android` → `./scripts/run-android-emu.sh`
+- **Real Fire HD 10 Preview (over `adb reverse`):**
+  ```bash
+  adb kill-server && adb start-server   # ensures host adb owns port 5037
+  adb -s <SERIAL> reverse tcp:5565 tcp:5565
+  adb -s <SERIAL> install -r android-app/build/dl165-display.apk
+  adb -s <SERIAL> shell am start -n com.firehd10.dl165/.MainActivity
+  ```
+
+### 4. Rebuild Android 11 Dual-ABI APK (`x86_64` + `arm64-v8a`)
+```bash
+./scripts/dev-shell.sh android
+# inside container:
+./android-app/build-apk.sh
+```

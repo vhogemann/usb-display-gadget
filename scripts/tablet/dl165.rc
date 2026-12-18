@@ -1,0 +1,8 @@
+# /vendor/etc/init/dl165.rc — Start localhost USB Display mode helper on boot.
+# Does NOT change USB mode on boot (normal USB ADB/charging remains untouched
+# until toggled from the DL-165 USB Display app).
+service dl165_ctl_srv /vendor/bin/dl165_ctl_srv
+    class late_start
+    user root
+    group root system inet
+    seclabel u:r:su:s0

@@ -1,0 +1,100 @@
+diff --git a/drivers/misc/mediatek/ssusb/mu3d/musb_gadget_ep0.c b/drivers/misc/mediatek/ssusb/mu3d/musb_gadget_ep0.c
+index 4514ee96..8189c87f 100644
+--- a/drivers/misc/mediatek/ssusb/mu3d/musb_gadget_ep0.c
++++ b/drivers/misc/mediatek/ssusb/mu3d/musb_gadget_ep0.c
+@@ -600,6 +600,16 @@ static void ep0_rxstate(struct musb *musb)
+ 	csr = mu3d_readl(mbase, U3D_EP0CSR) & EP0_W1C_BITS;
+ 
+ 	request = next_ep0_request(musb);
++	if (!request) {
++		/*
++		 * Deferred EP0 OUT (e.g. FunctionFS userspace daemon):
++		 * Do not stall when the host OUT data packet arrives before
++		 * userspace queues its read buffer. Leaving EP0_RXPKTRDY set
++		 * holds the packet in the EP0 FIFO (hardware NAKs further
++		 * packets) until musb_g_ep0_queue() drains it.
++		 */
++		return;
++	}
+ 	req = &request->request;
+ 
+ 	/* read packet and ack; or stall because of gadget driver bug:
+@@ -1264,6 +1274,14 @@ static int musb_g_ep0_queue(struct usb_ep *e, struct usb_request *r, gfp_t gfp_f
+ 		 * before the next packet arrives.  deferred responses
+ 		 * (after SETUP is acked) are racey.
+ 		 */
++	} else if (musb->ep0_state == MUSB_EP0_STAGE_RX &&
++		   (mu3d_readl(musb->mac_base, U3D_EP0CSR) & EP0_RXPKTRDY)) {
++		/*
++		 * Deferred EP0 OUT (FunctionFS): the OUT data packet already
++		 * arrived in the EP0 FIFO before userspace called read(ep0).
++		 * Drain it right now while holding musb->lock.
++		 */
++		ep0_rxstate(musb);
+ 	} else if (musb->ackpend) {
+ 		mu3d_writel(musb->mac_base, U3D_EP0CSR,
+ 			    (mu3d_readl(musb->mac_base, U3D_EP0CSR) & EP0_W1C_BITS) |
+diff --git a/drivers/usb/gadget/composite.c b/drivers/usb/gadget/composite.c
+index 6998fc29..14dd1c78 100644
+--- a/drivers/usb/gadget/composite.c
++++ b/drivers/usb/gadget/composite.c
+@@ -1360,6 +1360,12 @@ composite_setup(struct usb_gadget *gadget, const struct usb_ctrlrequest *ctrl)
+ 			break;
+ 		default:
+ 			DBG(cdev, "[COM]USB_REQ_GET_DESCRIPTOR w_value=0x%X\n", w_value);
++			/*
++			 * Forward DisplayLink vendor firmware descriptor (type 0x5F)
++			 * to active functions (e.g. FunctionFS dl165) instead of stalling.
++			 */
++			if ((w_value >> 8) == 0x5f)
++				goto unknown;
+ 			break;
+ 		}
+ 		break;
+@@ -1547,6 +1553,24 @@ unknown:
+ 			if (&f->list == &cdev->config->functions)
+ 				f = NULL;
+ 			break;
++
++		case USB_RECIP_DEVICE:
++			/*
++			 * Allow active functions (such as FunctionFS "dl165") to handle
++			 * non-standard / vendor device-recipient EP0 requests (e.g.
++			 * DisplayLink udl 0x12 channel select, 0x02 EDID, 0x5F desc).
++			 */
++			if (cdev->config) {
++				list_for_each_entry(f, &cdev->config->functions, list) {
++					if (f->setup) {
++						value = f->setup(f, ctrl);
++						if (value >= 0)
++							goto done;
++					}
++				}
++				f = NULL;
++			}
++			break;
+ 		}
+ 
+ 		if (f && f->setup)
+diff --git a/drivers/usb/gadget/f_fs.c b/drivers/usb/gadget/f_fs.c
+index 4fadfc96..3c90811d 100644
+--- a/drivers/usb/gadget/f_fs.c
++++ b/drivers/usb/gadget/f_fs.c
+@@ -2559,6 +2559,17 @@ static int ffs_func_setup(struct usb_function *f,
+ 			return ret;
+ 		break;
+ 
++	case USB_RECIP_DEVICE:
++		/*
++		 * Only forward device-recipient EP0 requests for the DisplayLink
++		 * FunctionFS instance ("dl165"), leaving "adb" untouched. Preserve
++		 * wIndex verbatim (udl EDID reads use wIndex = 0x00A1).
++		 */
++		if (!ffs->dev_name || strcmp(ffs->dev_name, "dl165") != 0)
++			return -EOPNOTSUPP;
++		ret = le16_to_cpu(creq->wIndex);
++		break;
++
+ 	default:
+ 		return -EOPNOTSUPP;
+ 	}

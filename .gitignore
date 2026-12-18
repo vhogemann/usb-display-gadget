@@ -1,0 +1,17 @@
+# Build outputs
+/build/
+/build-android-arm64/
+/android-app/build/
+
+# Local debug signing key (build-apk.sh regenerates it if missing)
+/android-app/.debug.keystore
+
+# Kernel work area: the 7 GB kernel checkout and build trees are not tracked.
+# Re-create with: git clone -b lineage-18.1 https://github.com/Long0823-1/kernel_amazon_suez kernel-suez/src
+# then apply kernel-suez/0001-usb-gadget-dl165-ep0-forwarding.patch.
+/kernel-suez/src/
+/kernel-suez/out/
+/kernel-suez/out-gcc63/
+
+# Device-specific boot images (firmware blobs; back up your own with dd).
+*.img
