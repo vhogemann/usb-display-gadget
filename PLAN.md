@@ -235,6 +235,19 @@ Reference source: Linux kernel `drivers/gpu/drm/udl/` (`udl_drv.c`, `udl_main.c`
    - Installed `/vendor/bin/dl165d`, `/vendor/bin/dl165_ctl_srv` (loopback `127.0.0.1:5566`, 0% idle CPU), `/vendor/bin/dl165_ctl.sh`, and `/vendor/etc/init/dl165.rc` persistently on the tablet, wired to one-tap **USB Display (`17e9:02ee`)**, **Test Mode (`1d6b:0165`)**, and **USB ADB (`1949:0288`)** buttons in `MainActivity.java`.
    - Kept `kernel-suez/boot_backup.img`, `kernel-suez/boot_fastboot.py` (`FACTFACT` MT8173 preloader handshake), and TWRP 3.6.1 on `recovery_x` (`mmcblk0p12`) with `persist.sys.recovery_update=false`.
 
-### Optional Future Work
+## 8. Next Milestone — Phase 5: Universal Rooted Android Support
+**Goal:** Package `usb-display-gadget` so it runs cleanly across other rooted Android phones and tablets without device-specific `/vendor` edits or kernel builds where unnecessary.
+
+### Target Device Tiers
+- **Modern rooted Android (Linux `4.14+` / `5.x` / `6.x`, ~2018+):** **Zero kernel patching required.** ConfigFS USB gadget (`CONFIG_USB_CONFIGFS_F_FS=y`), `FUNCTIONFS_ALL_CTRL_RECIP`, and standard DWC3/ChipIdea UDCs are already built in (and `dl165d` already requests `FUNCTIONFS_ALL_CTRL_RECIP` first). Only verify per device that binding `ffs.dl165` as the sole USB function assigns Bulk OUT **`EP 1 OUT` (`0x01`)**, which Linux `udl.ko` hardcodes.
+- **Legacy rooted Android (Linux `3.18` / `4.4` using `android_usb`):** Requires applying the equivalent ~35-line `composite.c` + `f_fs.c` EP0 forwarding patch from `kernel-suez/0001-usb-gadget-dl165-ep0-forwarding.patch` (plus any UDC-specific EP0/QMU fixes).
+
+### Planned Tasks
+1. **ConfigFS vs legacy `android_usb` auto-detection in `scripts/tablet/dl165_ctl.sh`:** Detect `/config/usb_gadget/g1` + `/sys/class/udc/*` first, falling back to `/sys/class/android_usb/android0` on legacy kernels.
+2. **Flashable Magisk / KernelSU module zip:** Bundle `dl165d`, `dl165_ctl_srv`, `dl165_ctl.sh`, a `service.sh` boot script, and a `sepolicy.rule` (for **SELinux Enforcing** ROMs) so installation requires no manual `/vendor` remount.
+3. **32-bit `armeabi-v7a` ABI support:** Add `armeabi-v7a` builds to `scripts/build-android-daemon.sh` and `android-app/build-apk.sh` for older 32-bit tablets.
+4. **In-app resolution / aspect-ratio picker:** Add a selector (`1280×800`, `1600×900`, `1920×1080`, `1920×1200`) in `MainActivity.java` passed to `dl165d` via `--width`/`--height` so 16:9 phones and 4:3/3:2 tablets advertise a matching native EDID.
+
+### Additional Future Work
 - **Phase 3 (Windows 11 native DisplayLink driver):** Reverse-engineer/implement the proprietary 9-byte `0xAF 0xE0` hardware Huffman table decoder (note: `dl165_proto.c` already skips `0xAF 0xE0`, `0xAF 0xA0`, and `0xAF 0x40` cleanly without losing stream sync).
 - **Dynamic resolution switching:** Test `1920×1200@30` alongside `1280×800@60` on a Linux host running `udl.ko`.

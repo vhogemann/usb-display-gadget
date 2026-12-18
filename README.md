@@ -14,7 +14,8 @@ Emulates a plug-and-play **DisplayLink DL-165 (`udl`)** USB 2.0 display adapter 
 - **Phase 4 (`suez` 3.18.140 Hardware Bring-Up):** **DONE & VERIFIED ON REAL FIRE HD 10!**
   - Patched `Long0823-1/kernel_amazon_suez` (`3.18.140+`, 53-line 3-file patch in `kernel-suez/0001-usb-gadget-dl165-ep0-forwarding.patch`): forwards `USB_RECIP_DEVICE` (`0x12`, `0x02` EDID, `0x5F` vendor desc) for `dl165` FunctionFS and fixes the MediaTek MT8173 `musb-mtu3d` deferred EP0 OUT FIFO stall race (`musb_gadget_ep0.c`).
   - Fixed MediaTek MU3D QMU 16-bit RX GPD length wrap by using a 16 KB (`16384`-byte) EP1 bulk read buffer in `dl165d` (`3.3%` CPU, `3.6 MB` RAM, 0 DMA errors).
-  - Installed persistently on tablet (`/vendor/bin/dl165d`, `/vendor/bin/dl165_ctl_srv`, `/vendor/bin/dl165_ctl.sh`, `/vendor/etc/init/dl165.rc`) with one-tap **USB Display (`17e9:02ee`)**, **Test Mode (`1d6b:0165`)**, and **USB ADB (`1949:0288`)** buttons right inside the app!
+  - Installed persistently on tablet (`/vendor/bin/dl165d`, `/vendor/bin/dl165_ctl_srv`, `/vendor/bin/dl165_ctl.sh`, `/vendor/etc/init/dl165.rc`) with one-tap **USB Display (`17e9:02ee`)**, **Test Mode (`1d6b:0165`)**, and **USB ADB (`1949:0288`)** buttons right inside the app, automatic screen clearing on USB disconnect/suspend, and host hotplug auto-detect rule (`scripts/99-firehd10-dl165-hotplug.rules`).
+- **Phase 5 (Universal Rooted Android Support — Next Milestone):** ConfigFS auto-detection, Magisk/KernelSU module with SELinux Enforcing policy, 32-bit `armeabi-v7a` support, and in-app resolution/aspect-ratio picker (see [PLAN.md](PLAN.md)).
 
 ## Quickstart Commands
 
@@ -22,6 +23,7 @@ Emulates a plug-and-play **DisplayLink DL-165 (`udl`)** USB 2.0 display adapter 
 1. Open the **DL-165 USB Display** app on the Fire HD 10.
 2. Tap **USB Display** (for real plug-and-play `17e9:02ee` on any stock Linux PC running `udl.ko`), **Test Mode** (`1d6b:0165` for `sudo ./build/dl165-host-sim`), or **USB ADB** (`1949:0288` to restore normal ADB).
 3. Tap anywhere on the screen to hide/show the top HUD for pure fullscreen monitor mode.
+4. *(Optional, GNOME Wayland host)* Install `scripts/99-firehd10-dl165-hotplug.rules` to `/etc/udev/rules.d/` and reload udev rules to trigger `udl` hotplug detection automatically (~20 s after plug-in, matching Linux's 10 s DRM poll window).
 
 ### 1. Build Native Host Tools & Run Unit Tests (in `dl165-core`)
 ```bash
