@@ -432,9 +432,13 @@ static void *ep1_reader_thread(void *arg)
 
         ssize_t n = read(ctx->ep1_fd, buf, buf_size);
         if (n < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == ESHUTDOWN) {
-                /* ESHUTDOWN happens normally while USB is disconnected/suspended. */
-                struct timespec ts = {0, 10 * 1000 * 1000}; /* 10 ms */
+            if (errno == EINTR || errno == EAGAIN || errno == ESHUTDOWN || errno == ENODEV) {
+                /*
+                 * ESHUTDOWN / ENODEV happen normally when the USB cable is
+                 * unplugged or suspended; keep the reader thread alive so
+                 * replugging the cable resumes streaming automatically.
+                 */
+                struct timespec ts = {0, 20 * 1000 * 1000}; /* 20 ms */
                 nanosleep(&ts, NULL);
                 continue;
             }

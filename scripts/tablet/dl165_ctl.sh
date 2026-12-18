@@ -19,6 +19,16 @@ start_dl165() {
     PID="$2"
 
     killall dl165d >/dev/null 2>&1 || true
+
+    # If USB-only adbd is holding the single android_usb ffs slot on a cold
+    # boot (no Wi-Fi ADB tcp port set), stop USB adbd cleanly so FunctionFS
+    # frees the gadget before dl165d binds.
+    TCP_PORT="$(getprop service.adb.tcp.port 2>/dev/null || true)"
+    if [ -z "${TCP_PORT}" ] || [ "${TCP_PORT}" = "-1" ]; then
+        setprop sys.usb.config none
+        sleep 0.3
+    fi
+
     echo 0 > "${ANDROID_USB}/enable"
     sleep 0.25
 

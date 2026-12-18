@@ -76,24 +76,31 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         Button btn = new Button(this);
         btn.setText(label);
         btn.setAllCaps(false);
-        btn.setTextSize(13f);
+        btn.setTextSize(15f);
         btn.setTextColor(Color.WHITE);
-        btn.setPadding(22, 10, 22, 10);
+        btn.setPadding(30, 18, 30, 18);
+        btn.setMinimumHeight(72);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.setMargins(8, 0, 0, 0);
+        lp.setMargins(12, 0, 0, 0);
         btn.setLayoutParams(lp);
-        btn.setOnClickListener(v -> sendCtlCommand(cmd));
+        btn.setOnClickListener(v -> {
+            btn.setAlpha(0.6f);
+            sendCtlCommand(cmd);
+        });
         return btn;
     }
 
     private void updateButtonHighlights(String mode) {
         currentMode = mode;
         if (btnUdl == null) return;
-        btnUdl.setBackgroundColor("udl".equals(mode)  ? 0xCC1E8E3E : 0x99222222);
-        btnTest.setBackgroundColor("test".equals(mode) ? 0xCC1A73E8 : 0x99222222);
-        btnAdb.setBackgroundColor("adb".equals(mode)  ? 0xCC7B1FA2 : 0x99222222);
+        btnUdl.setAlpha(1.0f);
+        btnTest.setAlpha(1.0f);
+        btnAdb.setAlpha(1.0f);
+        btnUdl.setBackgroundColor("udl".equals(mode)  ? 0xDD1E8E3E : 0xAA2A2A2A);
+        btnTest.setBackgroundColor("test".equals(mode) ? 0xDD1A73E8 : 0xAA2A2A2A);
+        btnAdb.setBackgroundColor("adb".equals(mode)  ? 0xDD7B1FA2 : 0xAA2A2A2A);
     }
 
     private void sendCtlCommand(final String cmd) {
@@ -101,18 +108,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             String resultMode = currentMode;
             try (Socket s = new Socket()) {
                 s.connect(new InetSocketAddress(DEFAULT_HOST, CTL_PORT), 1500);
-                s.setSoTimeout(5000);
+                s.setSoTimeout(6000);
                 OutputStream out = s.getOutputStream();
                 out.write((cmd + "\n").getBytes(StandardCharsets.US_ASCII));
                 out.flush();
                 BufferedReader in = new BufferedReader(
                         new InputStreamReader(s.getInputStream(), StandardCharsets.US_ASCII));
                 String line = in.readLine();
-                if (line != null && line.startsWith("OK ")) {
-                    resultMode = line.substring(3).trim();
+                if (line != null && (line.startsWith("OK ") || line.startsWith("ERR "))) {
+                    resultMode = line.substring(line.indexOf(' ') + 1).trim();
                 }
-            } catch (Exception ignored) {
-                /* Helper service not installed (e.g. emulator): keep HUD quiet. */
+            } catch (Exception e) {
+                resultMode = "no-ctl";
             }
             final String finalMode = resultMode;
             uiHandler.post(() -> updateButtonHighlights(finalMode));
@@ -147,10 +154,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.START);
-        hudParams.setMargins(16, 16, 16, 16);
+        hudParams.setMargins(24, 56, 24, 16);
         root.addView(statusBanner, hudParams);
 
-        /* Top-right one-tap USB mode switcher bar (hides together with HUD). */
+        /* Top-right one-tap USB mode switcher bar (below status-bar edge so taps never miss). */
         modeBar = new LinearLayout(this);
         modeBar.setOrientation(LinearLayout.HORIZONTAL);
         btnUdl  = makeModeButton("USB Display", "udl");
@@ -165,7 +172,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP | Gravity.END);
-        barParams.setMargins(16, 16, 16, 16);
+        barParams.setMargins(24, 48, 24, 16);
         root.addView(modeBar, barParams);
 
         root.setOnClickListener(v -> {

@@ -14,4 +14,4 @@
 
 ACTION=="add", SUBSYSTEM=="drm", KERNEL=="card[0-9]*-VGA-*", \
   ATTRS{idVendor}=="17e9", ATTRS{idProduct}=="02ee", \
-  RUN+="/usr/bin/systemd-run --no-block --unit=dl165-hotplug-%k /bin/sh -c 'sleep 2; echo off > /sys/class/drm/%k/status; sleep 0.5; echo detect > /sys/class/drm/%k/status'"
+  RUN+="/usr/bin/systemd-run --no-block --unit=dl165-hotplug-%k /bin/sh -c 'sleep 2; echo off > /sys/class/drm/%k/status; cat /sys/class/drm/%k/status >/dev/null; sleep 1.5; echo detect > /sys/class/drm/%k/status; cat /sys/class/drm/%k/status >/dev/null'"
