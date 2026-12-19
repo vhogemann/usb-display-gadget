@@ -10,12 +10,16 @@ Emulates a plug-and-play **DisplayLink DL-165 (`udl`)** USB 2.0 display adapter 
 ## Current Status
 - **Phase 0 (Portable Containers):** Done (`dl165-core`, `dl165-android`, and `dl165-kernel` with **Linaro GCC 6.3.1**).
 - **Phase 1 (Host Virtual USB Loopback):** Done (unit tests passing; verified real USB `dummy_hcd` → FunctionFS → `dl165d` → SDL2 preview).
-- **Phase 2 (Android 11 NDK Receiver):** Done (`77 KB` dual-ABI APK with tear-free `poll()` frame coalescing and one-tap USB mode toggle HUD).
+- **Phase 2 (Android 11 NDK Receiver):** Done (`97 KB` dual-ABI APK with tear-free `poll()` frame coalescing and one-tap USB mode toggle HUD).
+- **Phase 3 (Windows 11 Native DisplayLink `11.5.6380.0`):** **DONE & VERIFIED ON REAL FIRE HD 10!**
+  - Full Windows EP0 support (`0x5F` 26B descriptor + `0x05` CRC, `0x06` status `0xF0005000`, multi-byte `0x02` EDID with NACK, `0x03`/`0x04` 4 KiB RAM window, `0x14`), `0xAF 0xE0`/`0x78` 512-entry Huffman decoder, 8-bit plane sync (`0x60..0x63`, `0x70`), Huffman cache replay on reconnect, and **16 MiB virtual VRAM** with atomic double-buffer page-flipping (`0x306000` ↔ `0xB06000`).
+  - Tested live on Windows 11 (official DisplayLink `11.5.6380.0` driver, Extend & Mirror working with `unk=0`) via the included `scripts/win11-vm.sh` Podman KVM debug helper.
 - **Phase 4 (`suez` 3.18.140 Hardware Bring-Up):** **DONE & VERIFIED ON REAL FIRE HD 10!**
   - Patched `Long0823-1/kernel_amazon_suez` (`3.18.140+`, 53-line 3-file patch in `kernel-suez/0001-usb-gadget-dl165-ep0-forwarding.patch`): forwards `USB_RECIP_DEVICE` (`0x12`, `0x02` EDID, `0x5F` vendor desc) for `dl165` FunctionFS and fixes the MediaTek MT8173 `musb-mtu3d` deferred EP0 OUT FIFO stall race (`musb_gadget_ep0.c`).
   - Fixed MediaTek MU3D QMU 16-bit RX GPD length wrap by using a 16 KB (`16384`-byte) EP1 bulk read buffer in `dl165d` (`3.3%` CPU, `3.6 MB` RAM, 0 DMA errors).
   - Installed persistently on tablet (`/vendor/bin/dl165d`, `/vendor/bin/dl165_ctl_srv`, `/vendor/bin/dl165_ctl.sh`, `/vendor/etc/init/dl165.rc`) with one-tap **USB Display (`17e9:02ee`)**, **Test Mode (`1d6b:0165`)**, and **USB ADB (`1949:0288`)** buttons right inside the app, automatic screen clearing on USB disconnect/suspend, and host hotplug auto-detect rule (`scripts/99-firehd10-dl165-hotplug.rules`).
 - **Phase 5 (Universal Rooted Android Support — Next Milestone):** ConfigFS auto-detection, Magisk/KernelSU module with SELinux Enforcing policy, 32-bit `armeabi-v7a` support, and in-app resolution/aspect-ratio picker (see [PLAN.md](PLAN.md)).
+- **Phase 6 (GUD Generic USB Display & Open-Source Release — Planned):** Add mainline Linux `5.13+` `drm_gud` (`1d50:614d`) with LZ4 compression alongside DL-165, MIT `LICENSE`, and public release (see [PLAN.md](PLAN.md)).
 
 ## Quickstart Commands
 
@@ -65,4 +69,12 @@ sudo ./scripts/teardown_dummy_gadget.sh
 ./scripts/dev-shell.sh android
 # inside container:
 ./android-app/build-apk.sh
+```
+
+### 5. Local Windows 11 KVM Debug VM (Optional)
+```bash
+./scripts/win11-vm.sh start          # initial Windows 11 install (http://localhost:8006)
+./scripts/win11-vm.sh stop
+./scripts/win11-vm.sh start --usb    # enable 17e9:02ee USB passthrough (see scripts/98-dl165-win11-vm.rules)
+./scripts/win11-vm.sh attach         # hot-attach current 17e9:02ee node into QEMU
 ```

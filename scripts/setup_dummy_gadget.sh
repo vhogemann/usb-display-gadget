@@ -5,6 +5,7 @@
 # Usage:
 #   sudo ./scripts/setup_dummy_gadget.sh            # Safe test VID:PID (1d6b:0165) for dl165-host-sim
 #   sudo ./scripts/setup_dummy_gadget.sh --real-udl # DisplayLink VID:PID (17e9:02ee) for real udl.ko
+#   sudo ./scripts/setup_dummy_gadget.sh --win-vm   # DisplayLink VID:PID (17e9:02ee) for Windows VM passthrough (no host udl.ko)
 set -euo pipefail
 
 GADGET_DIR="/sys/kernel/config/usb_gadget/dl165"
@@ -13,18 +14,31 @@ FFS_DIR="/dev/usb-ffs/dl165"
 VID="0x1d6b"
 PID="0x0165"
 LOAD_UDL=0
+WIN_VM=0
 if [[ "${1:-}" == "--real-udl" ]]; then
   VID="0x17e9"
   PID="0x02ee"
   LOAD_UDL=1
+elif [[ "${1:-}" == "--win-vm" ]]; then
+  VID="0x17e9"
+  PID="0x02ee"
+  WIN_VM=1
 fi
 
 # 1. Load Fedora's built-in USB loopback emulator (`dummy_hcd`) and FunctionFS
+if [[ "$WIN_VM" -eq 1 && -w /sys/bus/usb/drivers_autoprobe ]]; then
+  # Ensure dummy_hcd's root hub binds to the kernel `hub` driver during probe.
+  echo 1 > /sys/bus/usb/drivers_autoprobe
+fi
 modprobe libcomposite
 modprobe usb_f_fs
 modprobe dummy_hcd
 if [[ "$LOAD_UDL" -eq 1 ]]; then
   modprobe udl
+fi
+if [[ "$WIN_VM" -eq 1 && -w /sys/bus/usb/drivers_autoprobe ]]; then
+  # Pause host USB driver auto-binding so udl.ko does not grab 17e9:02ee before QEMU does.
+  echo 0 > /sys/bus/usb/drivers_autoprobe
 fi
 
 # 2. Ensure configfs is mounted
@@ -63,8 +77,13 @@ if ! mountpoint -q "$FFS_DIR"; then
 fi
 
 echo "Ready! FunctionFS mounted at $FFS_DIR (VID:PID = ${VID}:${PID})."
-echo "1) Start gadget daemon:  sudo ./build/dl165d --ffs $FFS_DIR --udc-file $GADGET_DIR/UDC --udc dummy_udc.0"
-if [[ "$LOAD_UDL" -eq 0 ]]; then
-  echo "2) Start host simulator: sudo ./build/dl165-host-sim"
+if [[ "$WIN_VM" -eq 1 ]]; then
+  echo "1) Start verbose daemon: sudo ./build/dl165d --verbose --ffs $FFS_DIR --udc-file $GADGET_DIR/UDC --udc dummy_udc.0"
+  echo "   (drivers_autoprobe is set to 0 so host udl.ko will not bind; QEMU can claim 17e9:02ee directly!)"
+else
+  echo "1) Start gadget daemon:  sudo ./build/dl165d --ffs $FFS_DIR --udc-file $GADGET_DIR/UDC --udc dummy_udc.0"
+  if [[ "$LOAD_UDL" -eq 0 ]]; then
+    echo "2) Start host simulator: sudo ./build/dl165-host-sim"
+  fi
 fi
 echo "3) Start SDL2 preview:   ./scripts/dev-shell.sh core  ->  ./build/dl165-preview"

@@ -290,6 +290,9 @@ typedef struct {
     int             listen_fd;
     int             client_fd;
     uint16_t        port;
+    /* Cached latest `0xAF 0xE0` Huffman table so late-joining clients get it too. */
+    uint8_t         huff_pkt[5120];
+    size_t          huff_pkt_len;
 } tcp_bridge_t;
 
 static int tcp_bridge_init(tcp_bridge_t *br, uint16_t port)
@@ -298,6 +301,7 @@ static int tcp_bridge_init(tcp_bridge_t *br, uint16_t port)
     br->listen_fd = -1;
     br->client_fd = -1;
     br->port = port;
+    br->huff_pkt_len = 0U;
     if (port == 0) {
         return 0;
     }
@@ -365,12 +369,25 @@ static void tcp_bridge_send_all(tcp_bridge_t *br, const uint8_t *data, size_t le
     pthread_mutex_unlock(&br->lock);
 }
 
+#ifdef __ANDROID__
 static bool tcp_bridge_has_client(tcp_bridge_t *br)
 {
     pthread_mutex_lock(&br->lock);
     bool attached = (br->client_fd >= 0);
     pthread_mutex_unlock(&br->lock);
     return attached;
+}
+#endif
+
+static void tcp_bridge_cache_huff(tcp_bridge_t *br, const uint8_t *data, size_t len)
+{
+    if (len == 0U || len > sizeof(br->huff_pkt)) {
+        return;
+    }
+    pthread_mutex_lock(&br->lock);
+    memcpy(br->huff_pkt, data, len);
+    br->huff_pkt_len = len;
+    pthread_mutex_unlock(&br->lock);
 }
 
 /* Send a synthetic BLANKMODE register write to clear or unblank the Android client. */
@@ -413,6 +430,11 @@ static void tcp_bridge_poll_accept(tcp_bridge_t *br, const dl165_fb_t *fb)
         DL165_MSG_BULK, DL165_CMD_WRITEREG, DL165_REG_VIDREG_LOCK, 0x00,
     };
     tcp_bridge_send_all_locked(br, mode_pkt, sizeof(mode_pkt));
+    if (br->huff_pkt_len > 0U) {
+        fprintf(stderr, "[dl165d] Replaying cached Huffman table (%zu bytes)\n",
+                br->huff_pkt_len);
+        tcp_bridge_send_all_locked(br, br->huff_pkt, br->huff_pkt_len);
+    }
     pthread_mutex_unlock(&br->lock);
 }
 
@@ -434,6 +456,7 @@ typedef struct {
     dl165_fb_t    *fb;
     dl165_shm_t   *shm;
     tcp_bridge_t  *bridge;
+    bool           verbose;
 } ep1_ctx_t;
 
 /*
@@ -461,6 +484,8 @@ static void *ep1_reader_thread(void *arg)
 
     fprintf(stderr, "[dl165d] EP1 bulk reader thread started (buf=%zu bytes).\n", buf_size);
     bool logged_first_rx = false;
+    uint32_t verbose_pkts_logged = 0U;
+    uint64_t prev_unknown = 0U;
 
     while (g_running) {
         tcp_bridge_poll_accept(ctx->bridge, ctx->fb);
@@ -488,6 +513,24 @@ static void *ep1_reader_thread(void *arg)
             logged_first_rx = true;
         }
 
+        /* Cache `0xAF 0xE0` Huffman table packets for late-joining Android clients. */
+        bool is_huff_pkt = ((size_t)n >= 2U && buf[0] == DL165_MSG_BULK &&
+                            buf[1] == DL165_CMD_HUFFMAN_TABLE);
+        if (is_huff_pkt) {
+            tcp_bridge_cache_huff(ctx->bridge, buf, (size_t)n);
+        }
+
+        /* In verbose mode, hex-dump the first 32 bytes of the first 20 EP1 packets. */
+        if (ctx->verbose && verbose_pkts_logged < 20U) {
+            size_t dump_n = ((size_t)n < 32U) ? (size_t)n : 32U;
+            fprintf(stderr, "[dl165d] EP1 pkt #%u (%zd B): ", verbose_pkts_logged + 1U, n);
+            for (size_t i = 0U; i < dump_n; i++) {
+                fprintf(stderr, "%02x", buf[i]);
+            }
+            fprintf(stderr, "%s\n", ((size_t)n > dump_n) ? "..." : "");
+            verbose_pkts_logged++;
+        }
+
         /* Accept a newly connecting Android client before forwarding bytes. */
         tcp_bridge_poll_accept(ctx->bridge, ctx->fb);
 
@@ -496,11 +539,28 @@ static void *ep1_reader_thread(void *arg)
          * On Android, `com.firehd10.dl165` decodes the raw `0xAF` stream itself
          * directly into an `ANativeWindow` Surface. Skip redundant pixel
          * decoding in `dl165d` while the app is connected, except for tiny
-         * control/modeset chunks (<= 256 bytes) so we still track width/height
-         * for late-joining reconnects.
+         * control/modeset chunks (<= 256 bytes) and Huffman table uploads so
+         * we still track width/height/table state for reconnects.
          */
-        if (!tcp_bridge_has_client(ctx->bridge) || (size_t)n <= 256U) {
+        uint32_t prev_w = ctx->fb->width;
+        uint32_t prev_h = ctx->fb->height;
+        bool prev_blank = ctx->fb->blanked;
+        uint32_t prev_base16 = ctx->proto->base16_addr;
+        uint32_t prev_stride16 = ctx->proto->stride16_bytes;
+        uint8_t prev_depth = ctx->proto->regs[DL165_REG_COLORDEPTH];
+        if (!tcp_bridge_has_client(ctx->bridge) || (size_t)n <= 256U || is_huff_pkt) {
             dl165_proto_feed_bulk(ctx->proto, buf, (size_t)n);
+        }
+        if (ctx->verbose &&
+            (ctx->fb->width != prev_w || ctx->fb->height != prev_h ||
+             ctx->fb->blanked != prev_blank ||
+             ctx->proto->base16_addr != prev_base16 ||
+             ctx->proto->stride16_bytes != prev_stride16 ||
+             ctx->proto->regs[DL165_REG_COLORDEPTH] != prev_depth)) {
+            fprintf(stderr, "[dl165d] Regs: %ux%u blank=%d base16=0x%06x stride16=%u depth=0x%02x\n",
+                    ctx->fb->width, ctx->fb->height, ctx->fb->blanked ? 1 : 0,
+                    ctx->proto->base16_addr, ctx->proto->stride16_bytes,
+                    ctx->proto->regs[DL165_REG_COLORDEPTH]);
         }
 #else
         dl165_proto_feed_bulk(ctx->proto, buf, (size_t)n);
@@ -508,6 +568,17 @@ static void *ep1_reader_thread(void *arg)
             publish_fb_to_shm(ctx->shm, ctx->fb);
         }
 #endif
+
+        if (ctx->verbose && ctx->proto->unknown_opcodes > prev_unknown &&
+            ctx->proto->unknown_opcodes <= 32U) {
+            size_t dump_n = ((size_t)n < 32U) ? (size_t)n : 32U;
+            fprintf(stderr, "[dl165d] Unknown opcode in pkt (%zd B): ", n);
+            for (size_t i = 0U; i < dump_n; i++) {
+                fprintf(stderr, "%02x", buf[i]);
+            }
+            fprintf(stderr, "%s\n", ((size_t)n > dump_n) ? "..." : "");
+            prev_unknown = ctx->proto->unknown_opcodes;
+        }
 
         /* Forward the exact raw DisplayLink bytes to the Android bridge if attached. */
         tcp_bridge_send_all(ctx->bridge, buf, (size_t)n);
@@ -558,13 +629,14 @@ static void print_usage(const char *prog)
     fprintf(stderr,
             "Usage:\n"
             "  %s --demo [--width W] [--height H]\n"
-            "  %s --ffs /dev/usb-ffs/dl165 [--udc-file PATH --udc UDC_NAME] [--tcp-port PORT] [--width W] [--height H]\n",
+            "  %s --ffs /dev/usb-ffs/dl165 [--udc-file PATH --udc UDC_NAME] [--tcp-port PORT] [--width W] [--height H] [--verbose]\n",
             prog, prog);
 }
 
 int main(int argc, char **argv)
 {
     bool demo_mode = false;
+    bool verbose = false;
     const char *ffs_dir = "/dev/usb-ffs/dl165";
     const char *udc_file = NULL;
     const char *udc_name = NULL;
@@ -575,6 +647,8 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--demo") == 0) {
             demo_mode = true;
+        } else if (strcmp(argv[i], "--verbose") == 0) {
+            verbose = true;
         } else if (strcmp(argv[i], "--ffs") == 0 && i + 1 < argc) {
             ffs_dir = argv[++i];
         } else if (strcmp(argv[i], "--udc-file") == 0 && i + 1 < argc) {
@@ -687,11 +761,12 @@ int main(int argc, char **argv)
 
     /* 4. Start EP1 reader thread before binding UDC so we never miss early URBs. */
     ep1_ctx_t ep1_ctx = {
-        .ep1_fd = ep1_fd,
-        .proto  = &proto,
-        .fb     = &fb,
-        .shm    = shm,
-        .bridge = &bridge,
+        .ep1_fd  = ep1_fd,
+        .proto   = &proto,
+        .fb      = &fb,
+        .shm     = shm,
+        .bridge  = &bridge,
+        .verbose = verbose,
     };
     pthread_t ep1_tid;
     if (pthread_create(&ep1_tid, NULL, ep1_reader_thread, &ep1_ctx) != 0) {
@@ -796,12 +871,16 @@ int main(int argc, char **argv)
             uint16_t wLength = CPU_TO_LE16(req->wLength);
             bool is_in = (req->bRequestType & USB_DIR_IN) != 0;
 
-            uint8_t reply[256];
+            uint8_t reply[512];
             int rc = dl165_proto_handle_ep0(&proto,
                                             req->bRequestType,
                                             req->bRequest,
                                             wValue, wIndex, wLength,
                                             reply, sizeof(reply));
+            /* In verbose mode, log every EP0 request except repetitive 1-byte EDID reads. */
+            bool log_ep0 = verbose &&
+                           !(req->bRequest == DL165_USB_REQ_EDID_READ &&
+                             wLength == 2U && wValue != 0U);
             if (rc < 0) {
                 fprintf(stderr, "[dl165d] Stalling unknown EP0 req: type=0x%02x req=0x%02x val=0x%04x idx=0x%04x len=%u\n",
                         req->bRequestType, req->bRequest, wValue, wIndex, wLength);
@@ -812,14 +891,39 @@ int main(int argc, char **argv)
                     (void)write(ep0_fd, reply, 0);
                 }
             } else if (is_in) {
+                if (log_ep0) {
+                    fprintf(stderr, "[dl165d] EP0 IN:  type=0x%02x req=0x%02x val=0x%04x idx=0x%04x len=%u -> %d B\n",
+                            req->bRequestType, req->bRequest, wValue, wIndex, wLength, rc);
+                }
                 if (write(ep0_fd, reply, (size_t)rc) < 0) {
                     perror("[dl165d] EP0 IN write");
                 }
             } else {
-                /* OUT request (e.g. channel select 0x12): read & discard payload bytes. */
+                /* OUT request (e.g. channel select 0x12, RAM write 0x03). */
                 size_t to_read = (wLength < sizeof(reply)) ? wLength : sizeof(reply);
-                if (read(ep0_fd, reply, to_read) < 0) {
+                ssize_t got = read(ep0_fd, reply, to_read);
+                if (got < 0) {
                     perror("[dl165d] EP0 OUT read");
+                } else {
+                    if (log_ep0) {
+                        fprintf(stderr, "[dl165d] EP0 OUT: type=0x%02x req=0x%02x val=0x%04x idx=0x%04x len=%u (got=%zd B)",
+                                req->bRequestType, req->bRequest, wValue, wIndex, wLength, got);
+                        size_t dump_n = ((size_t)got < 32U) ? (size_t)got : 32U;
+                        if (dump_n > 0U) {
+                            fprintf(stderr, " data=");
+                            for (size_t i = 0U; i < dump_n; i++) {
+                                fprintf(stderr, "%02x", reply[i]);
+                            }
+                            if ((size_t)got > dump_n) {
+                                fprintf(stderr, "...");
+                            }
+                        }
+                        fprintf(stderr, "\n");
+                    }
+                    dl165_proto_handle_ep0_out_data(&proto,
+                                                    req->bRequest,
+                                                    wValue, wIndex,
+                                                    reply, (size_t)got);
                 }
             }
             break;
@@ -844,6 +948,7 @@ int main(int argc, char **argv)
 
     tcp_bridge_close(&bridge);
     close(ep0_fd);
+    dl165_proto_destroy(&proto);
     destroy_shared_fb(shm);
 
     fprintf(stderr, "[dl165d] Shutdown complete. Bulk bytes=%llu cmds=%llu pixels=%llu unknown=%llu\n",

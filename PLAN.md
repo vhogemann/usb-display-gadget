@@ -249,8 +249,26 @@ Reference source: Linux kernel `drivers/gpu/drm/udl/` (`udl_drv.c`, `udl_main.c`
 4. **In-app resolution / aspect-ratio picker:** Add a selector (`1280×800`, `1600×900`, `1920×1080`, `1920×1200`) in `MainActivity.java` passed to `dl165d` via `--width`/`--height` so 16:9 phones and 4:3/3:2 tablets advertise a matching native EDID.
 
 ### Additional Future Work
-- **Phase 3 (Windows 11 native DisplayLink driver):** Reverse-engineer/implement the proprietary 9-byte `0xAF 0xE0` hardware Huffman table decoder (note: `dl165_proto.c` already skips `0xAF 0xE0`, `0xAF 0xA0`, and `0xAF 0x40` cleanly without losing stream sync).
-- **Dynamic resolution switching:** Test `1920×1200@30` alongside `1280×800@60` on a Linux host running `udl.ko`.
+- **Dynamic resolution switching:** Test `1920×1200@30` alongside `1280×800@60` on Linux (`udl.ko`) and Windows 11.
+
+### Completed Milestone — Phase 3: Windows 11 Native DisplayLink (`11.5.6380.0`)
+**Status: COMPLETE & VERIFIED ON REAL FIRE HD 10 (`suez`) VIA WINDOWS 11 KVM VM!**
+
+What was added so the official Synaptics DisplayLink Windows 11 driver (`11.5.6380.0`) detects, extends, and mirrors cleanly with zero host-side configuration:
+1. **Complete Windows EP0 control surface (`core/dl165_proto.{h,c}`):**
+   - Upgraded `0x5F` vendor firmware descriptor to 26 bytes (`MaxArea`, `MaxWidth`, `MaxHeight`) and implemented **`0xC0 0x05`** CRC checksum verification (polynomial `0x101E`).
+   - Added **`0xC0 0x06`** device status/capabilities (`0xF0005000` + live blanking bits from `regs[0x1F]`).
+   - Added multi-byte **`0xC0 0x02`** EDID reads (`wIndex = 0x10A1`, big-endian offset) with out-of-range NACK (`0x01`).
+   - Backed the 4 KiB **`0xC000..0xCFFF`** RAM window (`0x40 0x03` / `0xC0 0x04`, mirroring registers at `0xC300..0xC3FF`) and accepted `0x40 0x14`.
+2. **Huffman decompression (`0xAF 0xE0` / `0x78`) & 8-bit plane sync:**
+   - Implemented the 9-byte binary Huffman table loader (`0xAF 0xE0`, 512 entries) and LSB-first delta RGB565 decoder (`0xAF 0x78`).
+   - Consumed 8-bit plane commands (`0x60..0x63`, `0x70`) and `0xAF 0x00` trailing pad bytes cleanly so 24-bit mode streams stay synchronized.
+3. **16 MiB virtual VRAM & atomic double-buffered page-flipping:**
+   - Windows DisplayLink double-buffers between `base16 = 0x306000` and `0xB06000` (`stride16 = 2560`, `depth = 0x01`). Backing `dl165_proto_t` with a 16 MiB virtual VRAM shadow (with cross-buffer `COPY16` and atomic flush on `BASE16_ADDR0` `0x22` / `VIDREG_LOCK` `0xFF` / unblank) fixed the black screen and delivered smooth, tear-free double-buffered rendering (and eliminated tearing spikes on Linux too).
+4. **Daemon & VM debug helpers:**
+   - `daemon/dl165d.c`: caches the latest `0xAF 0xE0` Huffman table and replays it to reconnecting Android clients, plus adds `--verbose` EP0/EP1 diagnostics.
+   - `scripts/win11-vm.sh` & `scripts/98-dl165-win11-vm.rules`: portable Podman `dockurr/windows` KVM debug VM helper with `attach`/`detach` USB passthrough via QEMU `hostdevice`.
+   - Verified live on real Fire HD 10 (`suez`) with Windows 11 DisplayLink `11.5.6380.0`: `huff=512`, `unk=0`, `62.1M+` pixels decoded, native Extend & Mirror working.
 
 ---
 

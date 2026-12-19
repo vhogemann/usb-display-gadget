@@ -46,6 +46,8 @@
 #define DL165_CMD_WRITERL16     0x69U
 #define DL165_CMD_WRITECOPY16   0x6AU
 #define DL165_CMD_WRITERLX16    0x6BU
+#define DL165_CMD_WRITECOMP8    0x70U
+#define DL165_CMD_WRITECOMP16   0x78U
 #define DL165_CMD_SYNC          0xA0U
 #define DL165_CMD_HUFFMAN_TABLE 0xE0U
 
@@ -59,13 +61,34 @@
 #define DL165_REG_BASE16_ADDR2   0x20U
 #define DL165_REG_BASE16_ADDR1   0x21U
 #define DL165_REG_BASE16_ADDR0   0x22U
+#define DL165_REG_STRIDE16_ADDR2 0x23U
+#define DL165_REG_STRIDE16_ADDR1 0x24U
+#define DL165_REG_STRIDE16_ADDR0 0x25U
 #define DL165_REG_VIDREG_LOCK    0xFFU
 
-/* EP0 USB control request codes used by Linux `udl`. */
+/* EP0 USB control request codes used by Linux `udl` and Windows DisplayLink drivers. */
 #define DL165_USB_REQ_EDID_READ       0x02U
+#define DL165_USB_REQ_RAM_WRITE       0x03U
+#define DL165_USB_REQ_RAM_READ        0x04U
+#define DL165_USB_REQ_DESC_VERIFY     0x05U
+#define DL165_USB_REQ_GET_STATUS      0x06U
 #define DL165_USB_REQ_GET_DESCRIPTOR  0x06U
 #define DL165_USB_REQ_SELECT_CHANNEL  0x12U
+#define DL165_USB_REQ_UNKNOWN_14      0x14U
 #define DL165_DESC_TYPE_VENDOR        0x5FU
+
+/* RAM window backing 0xC000..0xCFFF (includes registers at 0xC300..0xC3FF). */
+#define DL165_RAM_WINDOW_BASE         0xC000U
+#define DL165_RAM_WINDOW_SIZE         0x1000U
+
+/* Maximum Huffman decompression table entries (standard Windows table = 512). */
+#define DL165_HUFF_MAX_ENTRIES        512U
+
+/* Packed size of the 0x5F vendor firmware descriptor (with MaxArea/MaxWidth/MaxHeight). */
+#define DL165_VENDOR_DESC_SIZE        26U
+
+/* Full DisplayLink DL-1x5 16 MiB virtual video RAM space (supports double buffering). */
+#define DL165_VRAM_SIZE               (16U * 1024U * 1024U)
 
 /*
  * Internal parser states for the EP1 bulk byte stream.
@@ -113,10 +136,32 @@ typedef enum {
     PARSE_RLX16_RAW_LO,
     PARSE_RLX16_REPEAT_COUNT,
 
-    /* 0xAF 0xE0 <magic:BE32> <entry_count:BE32> <entry_count * 9 bytes> */
+    /* 0x60..0x63: 8-bit plane commands (consumed cleanly to keep stream in sync) */
+    PARSE_RAW8_DATA,
+    PARSE_RL8_COUNT,
+    PARSE_RL8_VAL,
+    PARSE_COPY8_SRC2,
+    PARSE_COPY8_SRC1,
+    PARSE_COPY8_SRC0,
+    PARSE_RLX8_RAW_COUNT,
+    PARSE_RLX8_RAW_VAL,
+    PARSE_RLX8_REPEAT_COUNT,
+
+    /* 0x70 / 0x78: Huffman bit-stream compressed pixel writes */
+    PARSE_COMP8_BITS,
+    PARSE_COMP16_BITS,
+
+    /* 0xAF 0xE0 <magic:BE32> <pad:BE16> <entry_count:BE16> <entry_count * 9 bytes> */
     PARSE_HUFF_HEADER,
+    PARSE_HUFF_ENTRIES,
     PARSE_SKIP_BYTES
 } dl165_parse_state_t;
+
+/* Single branch (bit 0 or bit 1) of a DisplayLink Huffman decompression entry. */
+typedef struct {
+    uint16_t color;
+    uint16_t jump;
+} dl165_huff_branch_t;
 
 /* Full state of an emulated DisplayLink DL-165 device. */
 typedef struct {
@@ -127,7 +172,21 @@ typedef struct {
 
     /* Shadow copy of all 256 DisplayLink registers (0x00..0xFF). */
     uint8_t     regs[256];
+    /* 4 KiB RAM window covering 0xC000..0xCFFF (0xC300..0xC3FF mirrors regs). */
+    uint8_t     ram_window[DL165_RAM_WINDOW_SIZE];
     uint32_t    base16_addr;               /* 24-bit base offset of 16bpp framebuffer */
+    uint32_t    stride16_bytes;            /* 24-bit line stride of 16bpp framebuffer */
+    uint32_t    last_flipped_base16;       /* Last base16_addr flushed from VRAM -> fb */
+    uint8_t    *vram;                      /* 16 MiB virtual VRAM (LE RGB565 bytes) */
+
+    /* Huffman decompression table loaded by `0xAF 0xE0` (used by 0x70 / 0x78). */
+    dl165_huff_branch_t huff_table[DL165_HUFF_MAX_ENTRIES][2];
+    uint16_t            huff_entry_count;
+    uint16_t            huff_cur_entry;
+    uint8_t             huff_entry_buf[9];
+    uint8_t             huff_entry_pos;
+    uint16_t            comp_table_idx;
+    uint16_t            comp_accum;
 
     /* Bulk stream parser state machine fields. */
     dl165_parse_state_t state;
@@ -158,6 +217,9 @@ typedef struct {
 void dl165_proto_init(dl165_proto_t *proto, dl165_fb_t *fb,
                       uint16_t pref_width, uint16_t pref_height, uint8_t pref_hz);
 
+/* Release resources owned by `proto` (the 16 MiB virtual VRAM shadow). */
+void dl165_proto_destroy(dl165_proto_t *proto);
+
 /*
  * Handle a USB EP0 control request from the host.
  *
@@ -178,6 +240,17 @@ int dl165_proto_handle_ep0(dl165_proto_t *proto,
                            uint16_t wLength,
                            uint8_t *out_buf,
                            size_t out_cap);
+
+/*
+ * Process the payload bytes received from an accepted EP0 OUT control request
+ * (e.g. `0x40 0x03` RAM writes targeting the register window at `0xC300..0xC3FF`).
+ */
+void dl165_proto_handle_ep0_out_data(dl165_proto_t *proto,
+                                     uint8_t bRequest,
+                                     uint16_t wValue,
+                                     uint16_t wIndex,
+                                     const uint8_t *data,
+                                     size_t len);
 
 /*
  * Feed a chunk of raw bytes received on Bulk EP1 OUT into the parser.

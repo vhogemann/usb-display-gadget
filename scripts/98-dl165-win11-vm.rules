@@ -1,0 +1,20 @@
+# Optional udev rule for rootless Podman/QEMU USB passthrough of DisplayLink DL-165
+# (17e9:02ee) into the local Windows 11 debug VM (scripts/win11-vm.sh start --usb).
+#
+# Install manually when you are ready to pass 17e9:02ee through to Windows:
+#   1. Grant your user read/write access to hotplugged 17e9:02ee USB device nodes:
+#        sudo cp scripts/98-dl165-win11-vm.rules /etc/udev/rules.d/
+#        sudo udevadm control --reload-rules
+#        sudo udevadm trigger --subsystem-match=usb --attr-match=idVendor=17e9 --attr-match=idProduct=02ee
+#
+#   2. Temporarily stop Fedora's host `udl.ko` from grabbing 17e9:02ee (avoids
+#      the Fedora 45 Mutter multi-GPU crash and lets QEMU claim the device):
+#        sudo rmmod udl
+#      (To prevent auto-reload on replug while debugging, temporarily add
+#      `blacklist udl` to /etc/modprobe.d/blacklist-udl-debug.conf, and remove
+#      that file when you want Linux plug-and-play back.)
+#
+#   3. Also disable /etc/udev/rules.d/99-firehd10-dl165-hotplug.rules temporarily
+#      if it triggers DRM hotplug actions on your host while testing in Windows.
+
+SUBSYSTEM=="usb", ATTR{idVendor}=="17e9", ATTR{idProduct}=="02ee", MODE="0666"

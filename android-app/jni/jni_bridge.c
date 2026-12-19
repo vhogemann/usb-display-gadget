@@ -278,10 +278,18 @@ static void *receiver_thread_main(void *arg)
 
             uint64_t now = monotonic_ms();
             if (now - last_stat_ms >= 1000ULL) {
+                double mbps = (double)bytes_this_sec / (1024.0 * 1024.0);
+                if (bytes_this_sec > 0U || frames_this_sec > 0U) {
+                    LOGI("Stats: %ux%u blank=%d huff=%u base16=0x%x stride16=%u px=%llu unk=%llu fps=%u %.2f MiB/s",
+                         fb.width, fb.height, fb.blanked ? 1 : 0,
+                         proto.huff_entry_count, proto.base16_addr, proto.stride16_bytes,
+                         (unsigned long long)proto.total_pixels_written,
+                         (unsigned long long)proto.unknown_opcodes,
+                         frames_this_sec, mbps);
+                }
                 if (fb.blanked) {
                     snprintf(msg, sizeof(msg), "USB disconnected — waiting for host...");
                 } else {
-                    double mbps = (double)bytes_this_sec / (1024.0 * 1024.0);
                     snprintf(msg, sizeof(msg), "DL-165 LIVE • %ux%u • %u fps • %.2f MiB/s",
                              fb.width, fb.height, frames_this_sec, mbps);
                 }
@@ -311,6 +319,7 @@ static void *receiver_thread_main(void *arg)
         }
     }
 
+    dl165_proto_destroy(&proto);
     free(rx_buf);
     free(pixel_mem);
     LOGI("Receiver thread stopped.");
