@@ -380,6 +380,77 @@ static void test_windows_double_buffering(void)
     printf("[PASS] test_windows_double_buffering (0x306000 <-> 0xB06000 page flip + COPY16)\n");
 }
 
+static void test_portrait_edid_and_modeset(void)
+{
+    uint8_t edid[DL165_EDID_SIZE];
+    assert(dl165_edid_generate(edid, 800, 1280, 60) == 0);
+    assert(dl165_edid_validate(edid) == 1);
+
+    /* Physical size is swapped for portrait (14cm x 22cm) and no 1024x768 fallback. */
+    assert(edid[21] == 14 && edid[22] == 22);
+    assert(edid[36] == 0x00);
+
+    /* DTD #1 encodes 800x1280 and DTD #2 encodes 1200x1920. */
+    uint16_t h1 = (uint16_t)(edid[56] | (((uint16_t)(edid[58] >> 4)) << 8));
+    uint16_t v1 = (uint16_t)(edid[59] | (((uint16_t)(edid[61] >> 4)) << 8));
+    uint16_t h2 = (uint16_t)(edid[74] | (((uint16_t)(edid[76] >> 4)) << 8));
+    uint16_t v2 = (uint16_t)(edid[77] | (((uint16_t)(edid[79] >> 4)) << 8));
+    assert(h1 == 800 && v1 == 1280);
+    assert(h2 == 1200 && v2 == 1920);
+
+    const size_t cap = (size_t)DL165_MAX_WIDTH * (size_t)DL165_MAX_HEIGHT;
+    uint16_t *storage = calloc(cap, sizeof(uint16_t));
+    assert(storage != NULL);
+
+    dl165_fb_t fb;
+    dl165_fb_init(&fb, storage, cap, 800, 1280);
+
+    dl165_proto_t proto;
+    dl165_proto_init(&proto, &fb, 800, 1280, 60);
+
+    /* Verify vendor descriptor MaxWidth/MaxHeight allow 1920+ portrait modes. */
+    uint8_t desc[64];
+    int dn = dl165_proto_handle_ep0(&proto, 0x80, 0x06, 0x5F00, 0x0000, sizeof(desc),
+                                    desc, sizeof(desc));
+    assert(dn == DL165_VENDOR_DESC_SIZE);
+    uint32_t max_w = (uint32_t)desc[15] | ((uint32_t)desc[16] << 8) |
+                     ((uint32_t)desc[17] << 16) | ((uint32_t)desc[18] << 24);
+    uint32_t max_h = (uint32_t)desc[22] | ((uint32_t)desc[23] << 8) |
+                     ((uint32_t)desc[24] << 16) | ((uint32_t)desc[25] << 24);
+    assert(max_w >= 1920U && max_h >= 1920U);
+
+    /* Commit an 800x1280 modeset (0x0320 x 0x0500). */
+    const uint8_t modeset[] = {
+        0xAF, 0x20, 0xFF, 0xFF,
+        0xAF, 0x20, 0x0F, 0x03,
+        0xAF, 0x20, 0x10, 0x20,
+        0xAF, 0x20, 0x17, 0x05,
+        0xAF, 0x20, 0x18, 0x00,
+        0xAF, 0x20, 0x1F, 0x00,
+        0xAF, 0x20, 0xFF, 0x00
+    };
+    dl165_proto_feed_bulk(&proto, modeset, sizeof(modeset));
+    assert(fb.width == 800 && fb.height == 1280);
+    assert(!fb.blanked);
+
+    /* Write cyan pixel (0x07FF) to bottom-right corner (x=799, y=1279). */
+    const uint32_t corner_addr = (1279U * 800U + 799U) * 2U;
+    const uint8_t corner_cmd[] = {
+        0xAF, 0x68,
+        (uint8_t)((corner_addr >> 16) & 0xFFU),
+        (uint8_t)((corner_addr >> 8) & 0xFFU),
+        (uint8_t)(corner_addr & 0xFFU),
+        0x01,
+        0x07, 0xFF
+    };
+    dl165_proto_feed_bulk(&proto, corner_cmd, sizeof(corner_cmd));
+    assert(fb.pixels[1279U * 800U + 799U] == 0x07FFU);
+
+    dl165_proto_destroy(&proto);
+    free(storage);
+    printf("[PASS] test_portrait_edid_and_modeset (800x1280@60, MaxH>=1920, bottom-right pixel)\n");
+}
+
 int main(void)
 {
     test_edid_generation();
@@ -387,6 +458,7 @@ int main(void)
     test_modeset_and_rlx16();
     test_huffman_and_8bit_commands();
     test_windows_double_buffering();
+    test_portrait_edid_and_modeset();
     printf("All DL-165 protocol tests passed!\n");
     return 0;
 }

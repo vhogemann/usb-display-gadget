@@ -177,8 +177,8 @@ static inline void put_le32_bytes(uint8_t out[4], uint32_t v)
  *
  * Includes the 3 TLV keys recognized by Windows DisplayLink 11.x and Linux `udl`:
  *   - 0x0200 MaxArea   (proto->sku_pixel_limit = 2,500,000 px)
- *   - 0x0201 MaxWidth  (1920 px)
- *   - 0x0202 MaxHeight (1200 px)
+ *   - 0x0201 MaxWidth  (DL165_MAX_WIDTH = 2048 px)
+ *   - 0x0202 MaxHeight (DL165_MAX_HEIGHT = 2048 px, allows portrait modes)
  */
 static void build_vendor_desc(const dl165_proto_t *proto,
                               uint8_t desc[DL165_VENDOR_DESC_SIZE])
@@ -199,13 +199,13 @@ static void build_vendor_desc(const dl165_proto_t *proto,
     desc[12] = 0x01U;
     desc[13] = 0x02U;
     desc[14] = 0x04U;
-    put_le32_bytes(&desc[15], 1920U);
+    put_le32_bytes(&desc[15], DL165_MAX_WIDTH);
 
     /* TLV 3: MaxHeight (0x0202) */
     desc[19] = 0x02U;
     desc[20] = 0x02U;
     desc[21] = 0x04U;
-    put_le32_bytes(&desc[22], 1200U);
+    put_le32_bytes(&desc[22], DL165_MAX_HEIGHT);
 }
 
 /*

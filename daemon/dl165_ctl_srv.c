@@ -3,17 +3,19 @@
  *
  * Why this exists:
  *   On LineageOS 18.1, normal Android apps cannot write directly to
- *   `/sys/class/android_usb/android0/*` or mount FunctionFS. Instead of
+ *   `/sys/class/android_usb/android0/ (sysfs files)` or mount FunctionFS. Instead of
  *   installing a general-purpose `su` binary, Android `init` launches this
  *   small (~15 KB) root daemon on boot via `/vendor/etc/init/dl165.rc`.
  *
  *   It does NOT change USB on boot — it simply sleeps in `accept()` on
- *   `127.0.0.1:5566` (loopback only, 0% CPU while idle) and accepts four
- *   fixed allowlisted commands from `com.firehd10.dl165`:
- *     - "udl"    -> switch USB to real DisplayLink DL-165 (`17e9:02ee`)
- *     - "test"   -> switch USB to safe test VID:PID (`1d6b:0165`)
- *     - "adb"    -> stop `dl165d` and restore stock Amazon USB ADB (`1949:0288`)
- *     - "status" -> return current USB mode ("udl", "test", or "adb")
+ *   `127.0.0.1:5566` (loopback only, 0% CPU while idle) and accepts fixed
+ *   allowlisted commands from `com.firehd10.dl165`:
+ *     - "udl"              -> switch USB to real DisplayLink DL-165 (`17e9:02ee`)
+ *     - "test"             -> switch USB to safe test VID:PID (`1d6b:0165`)
+ *     - "adb"              -> stop `dl165d` and restore stock Amazon USB ADB (`1949:0288`)
+ *     - "orient_landscape" -> set landscape EDID (`1280x800`), restart daemon if active
+ *     - "orient_portrait"  -> set portrait EDID (`800x1280`), restart daemon if active
+ *     - "status"           -> return current USB mode and orientation ("OK <mode> <orient>")
  */
 
 #include <arpa/inet.h>
@@ -30,6 +32,7 @@
 
 #define CTL_PORT 5566U
 #define CTL_SCRIPT "/vendor/bin/dl165_ctl.sh"
+#define ORIENT_FILE "/data/local/tmp/dl165_orient"
 
 static volatile sig_atomic_t g_running = 1;
 
@@ -71,6 +74,17 @@ static const char *detect_current_mode(void)
         return "test";
     }
     return "adb";
+}
+
+/* Read the persisted EDID orientation preference ("portrait" or "landscape"). */
+static const char *detect_current_orient(void)
+{
+    char orient[32];
+    read_sysfs_line(ORIENT_FILE, orient, sizeof(orient));
+    if (strcmp(orient, "portrait") == 0) {
+        return "portrait";
+    }
+    return "landscape";
 }
 
 /* Run `/vendor/bin/dl165_ctl.sh <arg>` directly via fork+exec (no shell injection). */
@@ -142,13 +156,17 @@ int main(void)
 
             char reply[64];
             if (strcmp(cmd, "status") == 0) {
-                snprintf(reply, sizeof(reply), "OK %s\n", detect_current_mode());
+                snprintf(reply, sizeof(reply), "OK %s %s\n",
+                         detect_current_mode(), detect_current_orient());
             } else if (strcmp(cmd, "udl") == 0 ||
                        strcmp(cmd, "test") == 0 ||
-                       strcmp(cmd, "adb") == 0) {
+                       strcmp(cmd, "adb") == 0 ||
+                       strcmp(cmd, "orient_landscape") == 0 ||
+                       strcmp(cmd, "orient_portrait") == 0) {
                 int rc = run_ctl_script(cmd);
-                snprintf(reply, sizeof(reply), "%s %s\n",
-                         (rc == 0) ? "OK" : "ERR", detect_current_mode());
+                snprintf(reply, sizeof(reply), "%s %s %s\n",
+                         (rc == 0) ? "OK" : "ERR",
+                         detect_current_mode(), detect_current_orient());
             } else {
                 snprintf(reply, sizeof(reply), "ERR unknown\n");
             }

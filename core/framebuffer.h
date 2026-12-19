@@ -15,11 +15,12 @@
 #include <stdbool.h>
 
 /*
- * Maximum supported resolution (2048x1280 @ 2 bytes/pixel = 5.0 MiB).
- * Easily covers both 1280x800 and the Fire HD 10's native 1920x1200 panel.
+ * Maximum supported resolution (2048x2048 @ 2 bytes/pixel = 8.0 MiB).
+ * Easily covers both landscape (1280x800, 1920x1200) and portrait (800x1280,
+ * 1200x1920) modes on the Fire HD 10.
  */
 #define DL165_MAX_WIDTH   2048U
-#define DL165_MAX_HEIGHT  1280U
+#define DL165_MAX_HEIGHT  2048U
 #define DL165_MAX_FB_BYTES (DL165_MAX_WIDTH * DL165_MAX_HEIGHT * 2U)
 
 /* POSIX shared memory name used between `dl165d` and `dl165-preview`. */

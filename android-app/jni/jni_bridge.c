@@ -52,6 +52,11 @@ typedef struct {
 
     /* Live status string shown in MainActivity's top-left HUD pill. */
     char            status_text[160];
+
+    /* Display contrast adjustment (50..200%, 100% = zero-overhead memcpy bypass). */
+    int             contrast_percent;
+    uint16_t        contrast_lut[65536];
+    bool            redraw_requested;
 } receiver_state_t;
 
 static receiver_state_t g_state = {
@@ -60,7 +65,39 @@ static receiver_state_t g_state = {
     .thread_started = false,
     .window = NULL,
     .status_text = "Idle",
+    .contrast_percent = 100,
+    .redraw_requested = false,
 };
+
+/*
+ * Precompute a 65,536-entry RGB565 lookup table for contrast scaling.
+ * Must be called with `g_state.lock` held.
+ */
+static void rebuild_contrast_lut(int percent)
+{
+    if (percent < 50) percent = 50;
+    if (percent > 200) percent = 200;
+    if (percent == 100) {
+        return; /* Fast memcpy path bypasses the LUT completely. */
+    }
+
+    const float scale = (float)percent / 100.0f;
+    for (uint32_t px = 0U; px < 65536U; px++) {
+        uint32_t r = (px >> 11) & 0x1FU;
+        uint32_t g = (px >> 5)  & 0x3FU;
+        uint32_t b =  px        & 0x1FU;
+
+        float fr = ((float)r - 15.5f) * scale + 15.5f;
+        float fg = ((float)g - 31.5f) * scale + 31.5f;
+        float fb = ((float)b - 15.5f) * scale + 15.5f;
+
+        uint32_t nr = (fr < 0.0f) ? 0U : (fr >= 31.0f ? 31U : (uint32_t)(fr + 0.5f));
+        uint32_t ng = (fg < 0.0f) ? 0U : (fg >= 63.0f ? 63U : (uint32_t)(fg + 0.5f));
+        uint32_t nb = (fb < 0.0f) ? 0U : (fb >= 31.0f ? 31U : (uint32_t)(fb + 0.5f));
+
+        g_state.contrast_lut[px] = (uint16_t)((nr << 11) | (ng << 5) | nb);
+    }
+}
 
 static uint64_t monotonic_ms(void)
 {
@@ -121,10 +158,26 @@ static void present_framebuffer(ANativeWindow *win,
             memset(&dst[(size_t)y * (size_t)out.stride], 0, (size_t)copy_w * sizeof(uint16_t));
         }
     } else {
-        for (uint32_t y = 0; y < copy_h; y++) {
-            memcpy(&dst[(size_t)y * (size_t)out.stride],
-                   &fb->pixels[(size_t)y * (size_t)fb->width],
-                   (size_t)copy_w * sizeof(uint16_t));
+        pthread_mutex_lock(&g_state.lock);
+        const int contrast = g_state.contrast_percent;
+        if (contrast == 100) {
+            pthread_mutex_unlock(&g_state.lock);
+            for (uint32_t y = 0; y < copy_h; y++) {
+                memcpy(&dst[(size_t)y * (size_t)out.stride],
+                       &fb->pixels[(size_t)y * (size_t)fb->width],
+                       (size_t)copy_w * sizeof(uint16_t));
+            }
+        } else {
+            /* Keep g_state.lock held so contrast_lut cannot tear mid-frame. */
+            const uint16_t *lut = g_state.contrast_lut;
+            for (uint32_t y = 0; y < copy_h; y++) {
+                uint16_t *dst_row = &dst[(size_t)y * (size_t)out.stride];
+                const uint16_t *src_row = &fb->pixels[(size_t)y * (size_t)fb->width];
+                for (uint32_t x = 0; x < copy_w; x++) {
+                    dst_row[x] = lut[src_row[x]];
+                }
+            }
+            pthread_mutex_unlock(&g_state.lock);
         }
     }
 
@@ -232,7 +285,7 @@ static void *receiver_thread_main(void *arg)
         pfd.events = POLLIN;
 
         while (g_state.running) {
-            int timeout_ms = fb.has_dirty ? 3 : 500;
+            int timeout_ms = fb.has_dirty ? 3 : 50;
             int prc = poll(&pfd, 1, timeout_ms);
             if (prc < 0) {
                 if (errno == EINTR) continue;
@@ -240,13 +293,15 @@ static void *receiver_thread_main(void *arg)
                 break;
             }
 
+            bool presented = false;
             if (prc == 0) {
-                /* Quiet gap after a burst (or 500 ms idle): flush pending frame now. */
+                /* Quiet gap after a burst (or 50 ms idle): flush pending frame now. */
                 if (fb.has_dirty) {
                     present_framebuffer(g_state.window, &fb, &cur_win_w, &cur_win_h);
                     dl165_fb_reset_dirty(&fb);
                     last_present_ms = monotonic_ms();
                     frames_this_sec++;
+                    presented = true;
                 }
             } else {
                 ssize_t n = recv(sock, rx_buf, rx_cap, 0);
@@ -273,7 +328,18 @@ static void *receiver_thread_main(void *arg)
                     dl165_fb_reset_dirty(&fb);
                     last_present_ms = now;
                     frames_this_sec++;
+                    presented = true;
                 }
+            }
+
+            /* Re-present immediately on UI requests (contrast drag / screen rotation). */
+            pthread_mutex_lock(&g_state.lock);
+            bool need_redraw = g_state.redraw_requested;
+            g_state.redraw_requested = false;
+            pthread_mutex_unlock(&g_state.lock);
+            if (need_redraw && !presented) {
+                present_framebuffer(g_state.window, &fb, &cur_win_w, &cur_win_h);
+                last_present_ms = monotonic_ms();
             }
 
             uint64_t now = monotonic_ms();
@@ -380,6 +446,36 @@ Java_com_firehd10_dl165_MainActivity_nativeStop(JNIEnv *env, jobject thiz)
         ANativeWindow_release(g_state.window);
         g_state.window = NULL;
     }
+}
+
+JNIEXPORT void JNICALL
+Java_com_firehd10_dl165_MainActivity_nativeSetContrast(JNIEnv *env, jobject thiz, jint percent)
+{
+    (void)env;
+    (void)thiz;
+
+    int clamped = (int)percent;
+    if (clamped < 50) clamped = 50;
+    if (clamped > 200) clamped = 200;
+
+    pthread_mutex_lock(&g_state.lock);
+    if (clamped != g_state.contrast_percent) {
+        rebuild_contrast_lut(clamped);
+        g_state.contrast_percent = clamped;
+    }
+    g_state.redraw_requested = true;
+    pthread_mutex_unlock(&g_state.lock);
+}
+
+JNIEXPORT void JNICALL
+Java_com_firehd10_dl165_MainActivity_nativeRequestRedraw(JNIEnv *env, jobject thiz)
+{
+    (void)env;
+    (void)thiz;
+
+    pthread_mutex_lock(&g_state.lock);
+    g_state.redraw_requested = true;
+    pthread_mutex_unlock(&g_state.lock);
 }
 
 JNIEXPORT jstring JNICALL

@@ -18,6 +18,7 @@
  */
 
 #include "edid.h"
+#include <stdbool.h>
 #include <string.h>
 
 /*
@@ -76,9 +77,10 @@ static void write_dtd(uint8_t dtd[18],
                         (((v_front_porch >> 4) & 0x03U) << 2) |
                         (((v_sync_width  >> 4) & 0x03U) << 0));
 
-    /* Bytes 12..14: Physical image size in millimeters (~217 mm x 136 mm = 10.1"). */
-    const uint16_t h_mm = 217;
-    const uint16_t v_mm = 136;
+    /* Bytes 12..14: Physical image size in millimeters (~10.1" panel). */
+    const bool portrait = (v_active > h_active);
+    const uint16_t h_mm = portrait ? 136 : 217;
+    const uint16_t v_mm = portrait ? 217 : 136;
     dtd[12] = (uint8_t)(h_mm & 0xFFU);
     dtd[13] = (uint8_t)(v_mm & 0xFFU);
     dtd[14] = (uint8_t)((((h_mm >> 8) & 0x0FU) << 4) | ((v_mm >> 8) & 0x0FU));
@@ -131,12 +133,14 @@ int dl165_edid_generate(uint8_t out_edid[DL165_EDID_SIZE],
     out_edid[18] = 1;
     out_edid[19] = 3;
 
-    /* 4. Display parameters: digital input, 22cm x 14cm, gamma 2.2, RGB color, preferred DTD. */
-    out_edid[20] = 0x80; /* Digital input */
-    out_edid[21] = 22;   /* Width in cm */
-    out_edid[22] = 14;   /* Height in cm */
-    out_edid[23] = 120;  /* Gamma = (120 + 100) / 100 = 2.20 */
-    out_edid[24] = 0x0A; /* RGB 4:4:4 + Preferred Timing Mode in DTD #1 */
+    const bool portrait = (height > width);
+
+    /* 4. Display parameters: digital input, physical size in cm, gamma 2.2, RGB color, preferred DTD. */
+    out_edid[20] = 0x80;                 /* Digital input */
+    out_edid[21] = portrait ? 14 : 22;   /* Width in cm */
+    out_edid[22] = portrait ? 22 : 14;   /* Height in cm */
+    out_edid[23] = 120;                  /* Gamma = (120 + 100) / 100 = 2.20 */
+    out_edid[24] = 0x0A;                 /* RGB 4:4:4 + Preferred Timing Mode in DTD #1 */
 
     /* 5. Standard sRGB color chromaticity coordinates. */
     static const uint8_t srgb_chroma[10] = {
@@ -144,9 +148,12 @@ int dl165_edid_generate(uint8_t out_edid[DL165_EDID_SIZE],
     };
     memcpy(&out_edid[25], srgb_chroma, sizeof(srgb_chroma));
 
-    /* 6. Established timings: allow 1024x768@60 as a safe universal fallback. */
+    /*
+     * 6. Established timings: allow 1024x768@60 as a safe universal fallback in
+     *    landscape only (omit it in portrait so hosts don't fall back to landscape).
+     */
     out_edid[35] = 0x00;
-    out_edid[36] = 0x08; /* 1024x768 @ 60 Hz */
+    out_edid[36] = portrait ? 0x00 : 0x08;
     out_edid[37] = 0x00;
 
     /* 7. Standard timings: fill all 8 slots with 0x01 0x01 ("unused"). */
@@ -155,11 +162,17 @@ int dl165_edid_generate(uint8_t out_edid[DL165_EDID_SIZE],
         out_edid[i + 1] = 0x01;
     }
 
-    /* 8. Detailed Timing Descriptor #1: Preferred mode (e.g. 1280x800@60). */
+    /* 8. Detailed Timing Descriptor #1: Preferred mode (e.g. 1280x800@60 or 800x1280@60). */
     write_dtd(&out_edid[54], width, height, refresh_hz);
 
-    /* 9. Detailed Timing Descriptor #2: Secondary option (1920x1080@30 if primary is smaller). */
-    if (width < 1920) {
+    /* 9. Detailed Timing Descriptor #2: Secondary option matched to orientation. */
+    if (portrait) {
+        if (height < 1920) {
+            write_dtd(&out_edid[72], 1200, 1920, 30);
+        } else {
+            write_dtd(&out_edid[72], 800, 1280, 60);
+        }
+    } else if (width < 1920) {
         write_dtd(&out_edid[72], 1920, 1080, 30);
     } else {
         write_dtd(&out_edid[72], 1280, 800, 60);
