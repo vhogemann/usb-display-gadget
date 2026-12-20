@@ -6,7 +6,8 @@
  * and provides a hideable HUD with:
  *   - Top-left: live resolution / FPS / USB mode status pill
  *   - Top-right: one-tap USB mode & Auto-Rotate toggle buttons:
- *       * "Display"  -> real plug-and-play DisplayLink DL-165 (`17e9:02ee`)
+ *       * "DL-165"   -> real plug-and-play DisplayLink DL-165 (`17e9:02ee`)
+ *       * "GUD"      -> mainline Linux 5.13+ GUD display (`1d50:614d`)
  *       * "Test"     -> safe test gadget (`1d6b:0165`) for `dl165-host-sim`
  *       * "ADB"      -> restore normal Amazon USB ADB (`1949:0288`)
  *       * "Auto-Rot" -> unlock/lock 4-way rotation + debounced EDID switch
@@ -84,6 +85,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private LinearLayout modeBar;
     private LinearLayout controlsPanel;
     private Button btnUdl;
+    private Button btnGud;
     private Button btnTest;
     private Button btnAdb;
     private Button btnAutoRot;
@@ -142,12 +144,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         btn.setAllCaps(false);
         btn.setTextSize(14f);
         btn.setTextColor(Color.WHITE);
-        btn.setPadding(22, 14, 22, 14);
+        btn.setPadding(18, 14, 18, 14);
         btn.setMinimumHeight(68);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.setMargins(10, 0, 0, 0);
+        lp.setMargins(8, 0, 0, 0);
         btn.setLayoutParams(lp);
         return btn;
     }
@@ -165,9 +167,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         currentMode = mode;
         if (btnUdl != null) {
             btnUdl.setAlpha(1.0f);
+            btnGud.setAlpha(1.0f);
             btnTest.setAlpha(1.0f);
             btnAdb.setAlpha(1.0f);
             btnUdl.setBackgroundColor("udl".equals(mode)  ? 0xDD1E8E3E : 0xAA2A2A2A);
+            btnGud.setBackgroundColor("gud".equals(mode)  ? 0xDD00897B : 0xAA2A2A2A);
             btnTest.setBackgroundColor("test".equals(mode) ? 0xDD1A73E8 : 0xAA2A2A2A);
             btnAdb.setBackgroundColor("adb".equals(mode)  ? 0xDD7B1FA2 : 0xAA2A2A2A);
         }
@@ -461,9 +465,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         /* Top-right compact USB mode & Auto-Rotate bar (fits cleanly in 1200 px portrait). */
         modeBar = new LinearLayout(this);
         modeBar.setOrientation(LinearLayout.HORIZONTAL);
-        btnUdl  = makeModeButton("Display", "udl");
-        btnTest = makeModeButton("Test",    "test");
-        btnAdb  = makeModeButton("ADB",     "adb");
+        btnUdl  = makeModeButton("DL-165", "udl");
+        btnGud  = makeModeButton("GUD",    "gud");
+        btnTest = makeModeButton("Test",   "test");
+        btnAdb  = makeModeButton("ADB",    "adb");
         btnAutoRot = makeTopButton("Auto-Rot");
         btnAutoRot.setOnClickListener(v -> {
             autoRotate = !autoRotate;
@@ -475,6 +480,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             }
         });
         modeBar.addView(btnUdl);
+        modeBar.addView(btnGud);
         modeBar.addView(btnTest);
         modeBar.addView(btnAdb);
         modeBar.addView(btnAutoRot);

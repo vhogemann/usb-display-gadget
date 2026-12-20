@@ -11,6 +11,7 @@
  *   `127.0.0.1:5566` (loopback only, 0% CPU while idle) and accepts fixed
  *   allowlisted commands from `com.firehd10.dl165`:
  *     - "udl"              -> switch USB to real DisplayLink DL-165 (`17e9:02ee`)
+ *     - "gud"              -> switch USB to mainline Linux GUD (`1d50:614d`)
  *     - "test"             -> switch USB to safe test VID:PID (`1d6b:0165`)
  *     - "adb"              -> stop `dl165d` and restore stock Amazon USB ADB (`1949:0288`)
  *     - "orient_landscape" -> set landscape EDID (`1280x800`), restart daemon if active
@@ -26,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -69,6 +71,9 @@ static const char *detect_current_mode(void)
 
     if (strcasecmp(vid, "17e9") == 0 && strcasecmp(pid, "02ee") == 0) {
         return "udl";
+    }
+    if (strcasecmp(vid, "1d50") == 0 && strcasecmp(pid, "614d") == 0) {
+        return "gud";
     }
     if (strcasecmp(vid, "1d6b") == 0 && strcasecmp(pid, "0165") == 0) {
         return "test";
@@ -159,6 +164,7 @@ int main(void)
                 snprintf(reply, sizeof(reply), "OK %s %s\n",
                          detect_current_mode(), detect_current_orient());
             } else if (strcmp(cmd, "udl") == 0 ||
+                       strcmp(cmd, "gud") == 0 ||
                        strcmp(cmd, "test") == 0 ||
                        strcmp(cmd, "adb") == 0 ||
                        strcmp(cmd, "orient_landscape") == 0 ||

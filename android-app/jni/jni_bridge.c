@@ -35,6 +35,8 @@
 
 #include "dl165_proto.h"
 #include "framebuffer.h"
+#include "gud_proto.h"
+#include "usbdisp_ipc.h"
 
 #define LOG_TAG "DL165Android"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  LOG_TAG, __VA_ARGS__)
@@ -215,6 +217,177 @@ static int connect_tcp(const char *host, int port)
     return fd;
 }
 
+/*
+ * Read exactly `len` bytes from `sock` using `poll()` so UI redraw requests
+ * (contrast drags, rotation) and shutdown stay responsive even while idle.
+ * Returns 0 on success, -1 on EOF, error, or shutdown.
+ */
+static int recv_exact_poll(int sock, uint8_t *buf, size_t len,
+                           const dl165_fb_t *fb,
+                           uint32_t *cur_win_w, uint32_t *cur_win_h)
+{
+    size_t got = 0U;
+    while (got < len && g_state.running) {
+        struct pollfd pfd;
+        pfd.fd = sock;
+        pfd.events = POLLIN;
+        int prc = poll(&pfd, 1, 50);
+        if (prc < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (prc == 0) {
+            pthread_mutex_lock(&g_state.lock);
+            bool need_redraw = g_state.redraw_requested;
+            g_state.redraw_requested = false;
+            pthread_mutex_unlock(&g_state.lock);
+            if (need_redraw && fb) {
+                present_framebuffer(g_state.window, fb, cur_win_w, cur_win_h);
+            }
+            continue;
+        }
+        ssize_t n = recv(sock, buf + got, len - got, 0);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) {
+            return -1;
+        }
+        got += (size_t)n;
+    }
+    return (got == len) ? 0 : -1;
+}
+
+/*
+ * Framed GUD receiver session (`"GUD1"` 28-byte LE header + payload).
+ * Each `USBDISP_IPC_RECT` packet holds one atomic dirty rectangle (raw or LZ4),
+ * so we present immediately after applying it for tear-free updates.
+ */
+static void run_gud_session(int sock, const uint8_t probe[4],
+                            dl165_fb_t *fb, uint32_t *cur_win_w, uint32_t *cur_win_h)
+{
+    uint8_t *payload_buf = malloc(GUD_MAX_BUFFER_SIZE);
+    uint8_t *lz4_scratch = malloc(GUD_MAX_BUFFER_SIZE);
+    if (!payload_buf || !lz4_scratch) {
+        LOGE("Failed to allocate GUD receiver buffers");
+        free(payload_buf);
+        free(lz4_scratch);
+        set_status("Error: out of memory (GUD)");
+        return;
+    }
+
+    LOGI("Detected GUD1 framed stream");
+    set_status("GUD connected — waiting for first frame...");
+
+    uint64_t last_stat_ms = monotonic_ms();
+    uint32_t frames_this_sec = 0U;
+    uint64_t bytes_this_sec = 0U;
+    bool have_first_hdr = true;
+
+    while (g_state.running) {
+        uint8_t hdr_wire[USBDISP_IPC_HEADER_SIZE];
+        if (have_first_hdr) {
+            memcpy(hdr_wire, probe, 4U);
+            if (recv_exact_poll(sock, hdr_wire + 4U, USBDISP_IPC_HEADER_SIZE - 4U,
+                                fb, cur_win_w, cur_win_h) != 0) {
+                break;
+            }
+            have_first_hdr = false;
+        } else {
+            if (recv_exact_poll(sock, hdr_wire, USBDISP_IPC_HEADER_SIZE,
+                                fb, cur_win_w, cur_win_h) != 0) {
+                break;
+            }
+        }
+
+        usbdisp_ipc_header_t hdr;
+        if (usbdisp_ipc_unpack(hdr_wire, &hdr) != 0) {
+            LOGE("Invalid GUD1 header magic — closing stream");
+            break;
+        }
+        bytes_this_sec += USBDISP_IPC_HEADER_SIZE;
+
+        if (hdr.type == USBDISP_IPC_MODE) {
+            if (hdr.width > 0U && hdr.height > 0U) {
+                dl165_fb_resize(fb, hdr.width, hdr.height);
+                present_framebuffer(g_state.window, fb, cur_win_w, cur_win_h);
+                dl165_fb_reset_dirty(fb);
+            }
+        } else if (hdr.type == USBDISP_IPC_BLANK) {
+            bool blanked = (hdr.flags & USBDISP_IPC_FLAG_BLANKED) != 0U;
+            if (blanked && fb->pixels && fb->width > 0U && fb->height > 0U) {
+                memset(fb->pixels, 0, (size_t)fb->width * (size_t)fb->height * sizeof(uint16_t));
+            }
+            fb->blanked = blanked;
+            if (blanked) {
+                present_framebuffer(g_state.window, fb, cur_win_w, cur_win_h);
+                dl165_fb_reset_dirty(fb);
+            }
+        } else if (hdr.type == USBDISP_IPC_RECT) {
+            if (hdr.payload_len > GUD_MAX_BUFFER_SIZE) {
+                LOGE("GUD rect payload too large: %u", hdr.payload_len);
+                break;
+            }
+            if (hdr.payload_len > 0U &&
+                recv_exact_poll(sock, payload_buf, hdr.payload_len,
+                                fb, cur_win_w, cur_win_h) != 0) {
+                break;
+            }
+            bytes_this_sec += hdr.payload_len;
+            bool is_lz4 = (hdr.flags & USBDISP_IPC_FLAG_LZ4) != 0U;
+            if (gud_proto_apply_rect(fb, hdr.x, hdr.y, hdr.width, hdr.height,
+                                     is_lz4, payload_buf, hdr.payload_len,
+                                     lz4_scratch, GUD_MAX_BUFFER_SIZE) == 0) {
+                fb->blanked = false;
+                present_framebuffer(g_state.window, fb, cur_win_w, cur_win_h);
+                dl165_fb_reset_dirty(fb);
+                frames_this_sec++;
+            } else {
+                LOGE("Failed to apply GUD rect (%u,%u %ux%u lz4=%d len=%u)",
+                     hdr.x, hdr.y, hdr.width, hdr.height,
+                     is_lz4 ? 1 : 0, hdr.payload_len);
+            }
+        } else if (hdr.payload_len > 0U) {
+            /* Drain unknown packet payload cleanly if small enough. */
+            if (hdr.payload_len > GUD_MAX_BUFFER_SIZE ||
+                recv_exact_poll(sock, payload_buf, hdr.payload_len,
+                                fb, cur_win_w, cur_win_h) != 0) {
+                break;
+            }
+        }
+
+        pthread_mutex_lock(&g_state.lock);
+        bool need_redraw = g_state.redraw_requested;
+        g_state.redraw_requested = false;
+        pthread_mutex_unlock(&g_state.lock);
+        if (need_redraw) {
+            present_framebuffer(g_state.window, fb, cur_win_w, cur_win_h);
+        }
+
+        uint64_t now = monotonic_ms();
+        if (now - last_stat_ms >= 1000ULL) {
+            double mbps = (double)bytes_this_sec / (1024.0 * 1024.0);
+            char msg[160];
+            if (fb->blanked) {
+                snprintf(msg, sizeof(msg), "USB disconnected — waiting for host...");
+            } else {
+                snprintf(msg, sizeof(msg), "GUD LIVE • %ux%u • %u fps • %.2f MiB/s",
+                         fb->width, fb->height, frames_this_sec, mbps);
+            }
+            set_status(msg);
+            frames_this_sec = 0U;
+            bytes_this_sec = 0U;
+            last_stat_ms = now;
+        }
+    }
+
+    free(lz4_scratch);
+    free(payload_buf);
+}
+
 static void *receiver_thread_main(void *arg)
 {
     (void)arg;
@@ -255,13 +428,40 @@ static void *receiver_thread_main(void *arg)
             continue;
         }
 
-        LOGI("Connected to DL-165 stream at %s:%d!", g_state.host, g_state.port);
+        LOGI("Connected to stream at %s:%d!", g_state.host, g_state.port);
         set_status("Connected — waiting for first frame...");
+
+        /* Auto-detect framed GUD1 vs raw DisplayLink 0xAF stream from first 4 bytes. */
+        uint8_t probe[4];
+        if (recv_exact_poll(sock, probe, 4U, &fb, &cur_win_w, &cur_win_h) != 0) {
+            close(sock);
+            continue;
+        }
+        if (probe[0] == 'G' && probe[1] == 'U' && probe[2] == 'D' && probe[3] == '1') {
+            run_gud_session(sock, probe, &fb, &cur_win_w, &cur_win_h);
+            close(sock);
+            if (fb.pixels && fb.width > 0U && fb.height > 0U) {
+                memset(fb.pixels, 0, (size_t)fb.width * (size_t)fb.height * sizeof(uint16_t));
+            }
+            fb.blanked = true;
+            if (g_state.window) {
+                present_framebuffer(g_state.window, &fb, &cur_win_w, &cur_win_h);
+            }
+            dl165_fb_reset_dirty(&fb);
+            if (g_state.running) {
+                struct timespec ts = {0, 500 * 1000 * 1000};
+                nanosleep(&ts, NULL);
+            }
+            continue;
+        }
+
+        /* Not GUD1 — feed the 4 probed bytes straight into the DL-165 parser. */
+        dl165_proto_feed_bulk(&proto, probe, 4U);
 
         uint64_t last_present_ms = monotonic_ms();
         uint64_t last_stat_ms = last_present_ms;
         uint32_t frames_this_sec = 0;
-        uint64_t bytes_this_sec = 0;
+        uint64_t bytes_this_sec = 4;
 
         /*
          * Tear-free frame coalescing using `poll()`:

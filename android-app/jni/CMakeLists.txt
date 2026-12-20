@@ -15,6 +15,8 @@ add_library(dl165_android SHARED
     ${CORE_DIR}/edid.c
     ${CORE_DIR}/framebuffer.c
     ${CORE_DIR}/dl165_proto.c
+    ${CORE_DIR}/lz4_block.c
+    ${CORE_DIR}/gud_proto.c
 )
 
 target_include_directories(dl165_android PRIVATE ${CORE_DIR})

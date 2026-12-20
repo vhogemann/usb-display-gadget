@@ -18,9 +18,9 @@ RUN dnf -y install --setopt=install_weak_deps=False \
 WORKDIR /workspace
 
 # ---------------------------------------------------------------------------
-# Stage 2: android-dev (Phase 2 — Android 11 API 30 SDK, NDK & AVD Emulator)
+# Stage 2a: android-build (Android API 30 SDK, Build-Tools & NDK — no emulator)
 # ---------------------------------------------------------------------------
-FROM core-dev AS android-dev
+FROM core-dev AS android-build
 
 ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk \
     ANDROID_SDK_ROOT=/opt/android-sdk \
@@ -28,9 +28,7 @@ ENV JAVA_HOME=/usr/lib/jvm/java-17-openjdk \
     PATH="/opt/android-sdk/cmdline-tools/latest/bin:/opt/android-sdk/platform-tools:/opt/android-sdk/emulator:${PATH}"
 
 RUN dnf -y install --setopt=install_weak_deps=False \
-        java-17-openjdk-devel libGL mesa-dri-drivers mesa-vulkan-drivers \
-        pulseaudio-libs nss libxkbcommon libX11 libXcursor libXdamage \
-        libXext libXfixes libXi libXrandr libXrender libXtst \
+        java-17-openjdk-devel \
     && dnf clean all
 
 # Install Android command-line tools (update zip revision if Google rotates it)
@@ -41,13 +39,28 @@ RUN mkdir -p "${ANDROID_SDK_ROOT}/cmdline-tools" \
     && mv "${ANDROID_SDK_ROOT}/cmdline-tools/cmdline-tools" "${ANDROID_SDK_ROOT}/cmdline-tools/latest" \
     && rm -f /tmp/cmdline-tools.zip
 
-# Accept licenses and install API 30 SDK, NDK, Emulator, and x86_64 AOSP system image
+# Accept licenses and install API 30 SDK, Build-Tools, and NDK
 RUN yes | sdkmanager --licenses >/dev/null \
     && sdkmanager \
         "platform-tools" \
         "platforms;android-30" \
         "build-tools;30.0.3" \
-        "ndk;25.2.9519653" \
+        "ndk;25.2.9519653"
+
+WORKDIR /workspace
+
+# ---------------------------------------------------------------------------
+# Stage 2b: android-dev (Adds Android 11 AVD Emulator & X11/Qt GUI libs)
+# ---------------------------------------------------------------------------
+FROM android-build AS android-dev
+
+RUN dnf -y install --setopt=install_weak_deps=False \
+        libGL mesa-dri-drivers mesa-vulkan-drivers \
+        pulseaudio-libs nss libxkbcommon libX11 libXcursor libXdamage \
+        libXext libXfixes libXi libXrandr libXrender libXtst \
+    && dnf clean all
+
+RUN sdkmanager \
         "emulator" \
         "system-images;android-30;default;x86_64"
 

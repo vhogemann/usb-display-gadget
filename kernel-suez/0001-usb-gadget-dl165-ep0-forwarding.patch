@@ -1,5 +1,5 @@
 diff --git a/drivers/misc/mediatek/ssusb/mu3d/musb_gadget_ep0.c b/drivers/misc/mediatek/ssusb/mu3d/musb_gadget_ep0.c
-index 4514ee96..8189c87f 100644
+index 4514ee96..5396bb1b 100644
 --- a/drivers/misc/mediatek/ssusb/mu3d/musb_gadget_ep0.c
 +++ b/drivers/misc/mediatek/ssusb/mu3d/musb_gadget_ep0.c
 @@ -600,6 +600,16 @@ static void ep0_rxstate(struct musb *musb)
@@ -19,6 +19,15 @@ index 4514ee96..8189c87f 100644
  	req = &request->request;
  
  	/* read packet and ack; or stall because of gadget driver bug:
+@@ -702,7 +712,7 @@ static void ep0_txstate(struct musb *musb)
+ 	 */
+ 	/* update the flags */
+ 	if (request->actual == request->length) {
+-		if (request->zero && (request->length % maxp == 0) && (request->length / maxp > 0)) {
++		if (request->zero && (request->length % maxp == 0)) {
+ 			/*
+ 			 * Send a ZLP without DATAEND. Because the length host requires
+ 			 * is longer than the actual data device sends. So pad a ZLP to
 @@ -1264,6 +1274,14 @@ static int musb_g_ep0_queue(struct usb_ep *e, struct usb_request *r, gfp_t gfp_f
  		 * before the next packet arrives.  deferred responses
  		 * (after SETUP is acked) are racey.
@@ -77,10 +86,18 @@ index 6998fc29..14dd1c78 100644
  
  		if (f && f->setup)
 diff --git a/drivers/usb/gadget/f_fs.c b/drivers/usb/gadget/f_fs.c
-index 4fadfc96..3c90811d 100644
+index 4fadfc96..abb3b0f6 100644
 --- a/drivers/usb/gadget/f_fs.c
 +++ b/drivers/usb/gadget/f_fs.c
-@@ -2559,6 +2559,17 @@ static int ffs_func_setup(struct usb_function *f,
+@@ -357,6 +357,7 @@ static void ffs_ep0_complete(struct usb_ep *ep, struct usb_request *req)
+ {
+ 	struct ffs_data *ffs = req->context;
+ 
++	ffs->ep0req_status = req->status ? req->status : req->actual;
+ 	complete_all(&ffs->ep0req_completion);
+ }
+ 
+@@ -2559,6 +2560,17 @@ static int ffs_func_setup(struct usb_function *f,
  			return ret;
  		break;
  

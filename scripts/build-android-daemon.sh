@@ -16,6 +16,8 @@ echo "==> Cross-compiling dl165d and dl165_ctl_srv for aarch64-linux-android26..
   "${REPO_ROOT}/core/edid.c" \
   "${REPO_ROOT}/core/framebuffer.c" \
   "${REPO_ROOT}/core/dl165_proto.c" \
+  "${REPO_ROOT}/core/lz4_block.c" \
+  "${REPO_ROOT}/core/gud_proto.c" \
   "${REPO_ROOT}/daemon/dl165d.c" \
   -o "${OUT_DIR}/dl165d"
 

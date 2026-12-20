@@ -4,6 +4,7 @@
 #
 # Usage:
 #   dl165_ctl.sh udl              # Switch to real plug-and-play DisplayLink DL-165 (17e9:02ee)
+#   dl165_ctl.sh gud              # Switch to mainline Linux GUD display (1d50:614d)
 #   dl165_ctl.sh test             # Switch to safe test gadget (1d6b:0165) for dl165-host-sim
 #   dl165_ctl.sh adb              # Stop dl165d and restore normal Amazon USB ADB (1949:0288)
 #   dl165_ctl.sh orient_landscape # Set 1280x800 landscape EDID (restarts daemon if active)
@@ -32,6 +33,8 @@ current_usb_mode() {
     PID="$(cat "${ANDROID_USB}/idProduct" 2>/dev/null || true)"
     if [ "${VID}" = "17e9" ] && [ "${PID}" = "02ee" ]; then
         echo "udl"
+    elif [ "${VID}" = "1d50" ] && [ "${PID}" = "614d" ]; then
+        echo "gud"
     elif [ "${VID}" = "1d6b" ] && [ "${PID}" = "0165" ]; then
         echo "test"
     else
@@ -39,9 +42,12 @@ current_usb_mode() {
     fi
 }
 
-start_dl165() {
+start_gadget() {
     VID="$1"
     PID="$2"
+    PROTO="$3"
+    MANUF="$4"
+    PRODUCT="$5"
     ORIENT="$(read_orient)"
     if [ "${ORIENT}" = "portrait" ]; then
         W=800
@@ -70,14 +76,15 @@ start_dl165() {
         mount -t functionfs dl165 "${FFS_DIR}"
     fi
 
-    echo "${VID}"         > "${ANDROID_USB}/idVendor"
-    echo "${PID}"         > "${ANDROID_USB}/idProduct"
-    echo "DisplayLink"    > "${ANDROID_USB}/iManufacturer"
-    echo "FireHD10-DL165" > "${ANDROID_USB}/iProduct"
-    echo "ffs"            > "${ANDROID_USB}/functions"
-    echo "dl165"          > "${ANDROID_USB}/f_ffs/aliases" 2>/dev/null || true
+    echo "${VID}"     > "${ANDROID_USB}/idVendor"
+    echo "${PID}"     > "${ANDROID_USB}/idProduct"
+    echo "${MANUF}"   > "${ANDROID_USB}/iManufacturer"
+    echo "${PRODUCT}" > "${ANDROID_USB}/iProduct"
+    echo "ffs"        > "${ANDROID_USB}/functions"
+    echo "dl165"      > "${ANDROID_USB}/f_ffs/aliases" 2>/dev/null || true
 
     nohup "${DAEMON}" \
+        --proto "${PROTO}" \
         --ffs "${FFS_DIR}" \
         --udc-file "${ANDROID_USB}/enable" \
         --udc 1 \
@@ -114,10 +121,13 @@ apply_orientation() {
     fi
     case "${CUR_MODE}" in
         udl)
-            start_dl165 "17e9" "02ee"
+            start_gadget "17e9" "02ee" "dl165" "DisplayLink" "FireHD10-DL165"
+            ;;
+        gud)
+            start_gadget "1d50" "614d" "gud" "FireHD10" "FireHD10-GUD"
             ;;
         test)
-            start_dl165 "1d6b" "0165"
+            start_gadget "1d6b" "0165" "dl165" "DisplayLink" "FireHD10-DL165"
             ;;
         *)
             # Never disturb USB ADB mode when orientation changes.
@@ -128,10 +138,13 @@ apply_orientation() {
 
 case "${MODE}" in
     udl)
-        start_dl165 "17e9" "02ee"
+        start_gadget "17e9" "02ee" "dl165" "DisplayLink" "FireHD10-DL165"
+        ;;
+    gud)
+        start_gadget "1d50" "614d" "gud" "FireHD10" "FireHD10-GUD"
         ;;
     test)
-        start_dl165 "1d6b" "0165"
+        start_gadget "1d6b" "0165" "dl165" "DisplayLink" "FireHD10-DL165"
         ;;
     adb)
         stop_dl165_restore_adb
@@ -143,7 +156,7 @@ case "${MODE}" in
         apply_orientation "portrait"
         ;;
     *)
-        echo "Usage: $0 {udl|test|adb|orient_landscape|orient_portrait}" >&2
+        echo "Usage: $0 {udl|gud|test|adb|orient_landscape|orient_portrait}" >&2
         exit 1
         ;;
 esac

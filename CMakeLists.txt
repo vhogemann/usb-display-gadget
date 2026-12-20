@@ -15,6 +15,8 @@ add_library(dl165_core STATIC
     core/edid.c
     core/framebuffer.c
     core/dl165_proto.c
+    core/lz4_block.c
+    core/gud_proto.c
 )
 target_include_directories(dl165_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/core)
 
@@ -25,6 +27,10 @@ enable_testing()
 add_executable(test_dl165_proto tests/test_dl165_proto.c)
 target_link_libraries(test_dl165_proto PRIVATE dl165_core)
 add_test(NAME dl165_proto_tests COMMAND test_dl165_proto)
+
+add_executable(test_gud_proto tests/test_gud_proto.c)
+target_link_libraries(test_gud_proto PRIVATE dl165_core)
+add_test(NAME gud_proto_tests COMMAND test_gud_proto)
 
 # ---------------------------------------------------------------------------
 # 3. FunctionFS USB Gadget Daemon (`dl165d`)
@@ -63,6 +69,10 @@ if(LIBUSB_FOUND)
     add_executable(dl165-host-sim tools/dl165_host_sim.c)
     target_include_directories(dl165-host-sim PRIVATE ${LIBUSB_INCLUDE_DIRS})
     target_link_libraries(dl165-host-sim PRIVATE dl165_core ${LIBUSB_LIBRARIES})
+
+    add_executable(gud-host-sim tools/gud_host_sim.c)
+    target_include_directories(gud-host-sim PRIVATE ${LIBUSB_INCLUDE_DIRS})
+    target_link_libraries(gud-host-sim PRIVATE dl165_core ${LIBUSB_LIBRARIES})
 else()
-    message(STATUS "libusb-1.0 not found; skipping dl165-host-sim.")
+    message(STATUS "libusb-1.0 not found; skipping dl165-host-sim and gud-host-sim.")
 endif()

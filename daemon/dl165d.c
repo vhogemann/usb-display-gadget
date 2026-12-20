@@ -46,6 +46,8 @@
 #include "dl165_proto.h"
 #include "edid.h"
 #include "framebuffer.h"
+#include "gud_proto.h"
+#include "usbdisp_ipc.h"
 
 /* Helper macros for little-endian descriptor fields (USB is always LE). */
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
@@ -171,6 +173,28 @@ static const struct dl165_ffs_strings g_ffs_strings = {
     },
 };
 
+#define STR_INTF_GUD "FireHD10 GUD Display"
+struct gud_ffs_strings {
+    struct usb_functionfs_strings_head header;
+    struct {
+        uint16_t code;
+        const char str1[sizeof(STR_INTF_GUD)];
+    } __attribute__((packed)) lang0;
+} __attribute__((packed));
+
+static const struct gud_ffs_strings g_gud_ffs_strings = {
+    .header = {
+        .magic      = CPU_TO_LE32(FUNCTIONFS_STRINGS_MAGIC),
+        .length     = CPU_TO_LE32(sizeof(struct gud_ffs_strings)),
+        .str_count  = CPU_TO_LE32(1),
+        .lang_count = CPU_TO_LE32(1),
+    },
+    .lang0 = {
+        .code = CPU_TO_LE16(0x0409),
+        .str1 = STR_INTF_GUD,
+    },
+};
+
 /* Global stop flag flipped by SIGINT/SIGTERM for clean UDC unbinding. */
 static volatile sig_atomic_t g_running = 1;
 
@@ -290,17 +314,19 @@ typedef struct {
     int             listen_fd;
     int             client_fd;
     uint16_t        port;
+    bool            is_gud_mode;
     /* Cached latest `0xAF 0xE0` Huffman table so late-joining clients get it too. */
     uint8_t         huff_pkt[5120];
     size_t          huff_pkt_len;
 } tcp_bridge_t;
 
-static int tcp_bridge_init(tcp_bridge_t *br, uint16_t port)
+static int tcp_bridge_init(tcp_bridge_t *br, uint16_t port, bool is_gud_mode)
 {
     pthread_mutex_init(&br->lock, NULL);
     br->listen_fd = -1;
     br->client_fd = -1;
     br->port = port;
+    br->is_gud_mode = is_gud_mode;
     br->huff_pkt_len = 0U;
     if (port == 0) {
         return 0;
@@ -400,6 +426,82 @@ static void tcp_bridge_send_blank(tcp_bridge_t *br, bool blanked)
     tcp_bridge_send_all(br, blank_pkt, sizeof(blank_pkt));
 }
 
+/* Caller must hold `br->lock`. */
+static void tcp_bridge_send_gud_mode_locked(tcp_bridge_t *br, uint32_t width, uint32_t height)
+{
+    usbdisp_ipc_header_t hdr = {
+        .magic = USBDISP_IPC_MAGIC,
+        .type = USBDISP_IPC_MODE,
+        .flags = 0U,
+        .x = 0U,
+        .y = 0U,
+        .width = width,
+        .height = height,
+        .payload_len = 0U,
+    };
+    uint8_t wire[USBDISP_IPC_HEADER_SIZE];
+    usbdisp_ipc_pack(&hdr, wire);
+    tcp_bridge_send_all_locked(br, wire, sizeof(wire));
+}
+
+static void tcp_bridge_send_gud_mode(tcp_bridge_t *br, uint32_t width, uint32_t height)
+{
+    pthread_mutex_lock(&br->lock);
+    tcp_bridge_send_gud_mode_locked(br, width, height);
+    pthread_mutex_unlock(&br->lock);
+}
+
+/* Caller must hold `br->lock`. */
+static void tcp_bridge_send_gud_blank_locked(tcp_bridge_t *br, bool blanked)
+{
+    usbdisp_ipc_header_t hdr = {
+        .magic = USBDISP_IPC_MAGIC,
+        .type = USBDISP_IPC_BLANK,
+        .flags = blanked ? USBDISP_IPC_FLAG_BLANKED : 0U,
+        .x = 0U,
+        .y = 0U,
+        .width = 0U,
+        .height = 0U,
+        .payload_len = 0U,
+    };
+    uint8_t wire[USBDISP_IPC_HEADER_SIZE];
+    usbdisp_ipc_pack(&hdr, wire);
+    tcp_bridge_send_all_locked(br, wire, sizeof(wire));
+}
+
+static void tcp_bridge_send_gud_blank(tcp_bridge_t *br, bool blanked)
+{
+    pthread_mutex_lock(&br->lock);
+    tcp_bridge_send_gud_blank_locked(br, blanked);
+    pthread_mutex_unlock(&br->lock);
+}
+
+static void tcp_bridge_send_gud_rect(tcp_bridge_t *br,
+                                     uint32_t x, uint32_t y,
+                                     uint32_t width, uint32_t height,
+                                     bool is_lz4,
+                                     const uint8_t *payload, uint32_t payload_len)
+{
+    usbdisp_ipc_header_t hdr = {
+        .magic = USBDISP_IPC_MAGIC,
+        .type = USBDISP_IPC_RECT,
+        .flags = is_lz4 ? USBDISP_IPC_FLAG_LZ4 : 0U,
+        .x = x,
+        .y = y,
+        .width = width,
+        .height = height,
+        .payload_len = payload_len,
+    };
+    uint8_t wire[USBDISP_IPC_HEADER_SIZE];
+    usbdisp_ipc_pack(&hdr, wire);
+    pthread_mutex_lock(&br->lock);
+    tcp_bridge_send_all_locked(br, wire, sizeof(wire));
+    if (br->client_fd >= 0 && payload_len > 0U) {
+        tcp_bridge_send_all_locked(br, payload, payload_len);
+    }
+    pthread_mutex_unlock(&br->lock);
+}
+
 /* Accept a waiting client (non-blocking) and immediately replay current modeset. */
 static void tcp_bridge_poll_accept(tcp_bridge_t *br, const dl165_fb_t *fb)
 {
@@ -416,8 +518,15 @@ static void tcp_bridge_poll_accept(tcp_bridge_t *br, const dl165_fb_t *fb)
     int one = 1;
     (void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     br->client_fd = cfd;
-    fprintf(stderr, "[dl165d] TCP bridge client connected! Replaying mode %ux%u\n",
-            fb->width, fb->height);
+    fprintf(stderr, "[dl165d] TCP bridge client connected! Replaying mode %ux%u (%s)\n",
+            fb->width, fb->height, br->is_gud_mode ? "GUD" : "DL-165");
+
+    if (br->is_gud_mode) {
+        tcp_bridge_send_gud_mode_locked(br, fb->width, fb->height);
+        tcp_bridge_send_gud_blank_locked(br, fb->blanked);
+        pthread_mutex_unlock(&br->lock);
+        return;
+    }
 
     /* Send synthetic DisplayLink modeset registers so late-joining clients resize immediately. */
     uint8_t mode_pkt[] = {
@@ -449,18 +558,196 @@ static void tcp_bridge_close(tcp_bridge_t *br)
     pthread_mutex_destroy(&br->lock);
 }
 
+/* Active GUD bulk transfer state armed by EP0 `GUD_REQ_SET_BUFFER`. */
+typedef struct {
+    bool     active;
+    uint32_t x;
+    uint32_t y;
+    uint32_t width;
+    uint32_t height;
+    uint32_t uncompressed_len;
+    uint32_t expected_wire_len;
+    uint32_t received_len;
+    uint8_t  compression;
+} gud_xfer_state_t;
+
 /* Shared context passed to the EP1 bulk reader thread. */
 typedef struct {
-    int            ep1_fd;
-    dl165_proto_t *proto;
-    dl165_fb_t    *fb;
-    dl165_shm_t   *shm;
-    tcp_bridge_t  *bridge;
-    bool           verbose;
+    int               ep1_fd;
+    bool              is_gud_mode;
+    dl165_proto_t    *proto;
+    gud_proto_t      *gud_proto;
+    pthread_mutex_t  *gud_lock;
+    pthread_cond_t   *gud_cond;
+    gud_xfer_state_t *gud_xfer;
+    dl165_fb_t       *fb;
+    dl165_shm_t      *shm;
+    tcp_bridge_t     *bridge;
+    bool              verbose;
 } ep1_ctx_t;
 
 /*
- * EP1 Bulk OUT Reader Thread:
+ * EP1 Bulk OUT Reader Thread (GUD mode):
+ * Waits for `GUD_REQ_SET_BUFFER` to arm a transfer, reads the exact wire bytes
+ * in <= 16 KB, 512-byte-aligned chunks, applies locally on desktop Linux, and
+ * forwards the framed `"GUD1"` packet over TCP to Android.
+ *
+ * Sizing the final read to `round_up_512(remaining)` avoids a classic
+ * FunctionFS hang: Linux `gud.ko` calls `usb_bulk_msg()` without
+ * `URB_ZERO_PACKET`, so a larger read would block forever whenever the
+ * transfer length is an exact multiple of 512 bytes.
+ */
+static void *ep1_gud_reader_thread(void *arg)
+{
+    ep1_ctx_t *ctx = (ep1_ctx_t *)arg;
+    uint8_t *xfer_buf = malloc(GUD_MAX_BUFFER_SIZE);
+#ifndef __ANDROID__
+    uint8_t *lz4_scratch = malloc(GUD_MAX_BUFFER_SIZE);
+#else
+    uint8_t *lz4_scratch = NULL;
+#endif
+    if (!xfer_buf
+#ifndef __ANDROID__
+        || !lz4_scratch
+#endif
+    ) {
+        fprintf(stderr, "[dl165d] Out of memory allocating GUD buffers\n");
+        free(xfer_buf);
+        free(lz4_scratch);
+        return NULL;
+    }
+
+    fprintf(stderr, "[dl165d] GUD EP1 bulk reader thread started.\n");
+    bool logged_first_rx = false;
+
+    while (g_running) {
+        pthread_mutex_lock(ctx->gud_lock);
+        while (g_running && !ctx->gud_xfer->active) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 50 * 1000 * 1000;
+            if (ts.tv_nsec >= 1000000000L) {
+                ts.tv_sec += 1;
+                ts.tv_nsec -= 1000000000L;
+            }
+            (void)pthread_cond_timedwait(ctx->gud_cond, ctx->gud_lock, &ts);
+            if (!ctx->gud_xfer->active) {
+                dl165_fb_t fb_snap = *ctx->fb;
+                pthread_mutex_unlock(ctx->gud_lock);
+                tcp_bridge_poll_accept(ctx->bridge, &fb_snap);
+                pthread_mutex_lock(ctx->gud_lock);
+            }
+        }
+        if (!g_running) {
+            pthread_mutex_unlock(ctx->gud_lock);
+            break;
+        }
+        gud_xfer_state_t xfer = *ctx->gud_xfer;
+        pthread_mutex_unlock(ctx->gud_lock);
+
+        if (xfer.expected_wire_len == 0U || xfer.expected_wire_len > GUD_MAX_BUFFER_SIZE) {
+            pthread_mutex_lock(ctx->gud_lock);
+            ctx->gud_xfer->active = false;
+            pthread_mutex_unlock(ctx->gud_lock);
+            continue;
+        }
+
+        uint32_t received = xfer.received_len;
+        bool aborted = false;
+        while (g_running && received < xfer.expected_wire_len) {
+            uint32_t rem = xfer.expected_wire_len - received;
+            size_t req_len = (rem >= 16384U) ? 16384U : (((size_t)rem + 511U) & ~511U);
+            if (req_len == 0U) {
+                req_len = 512U;
+            }
+            /* Avoid overflowing `xfer_buf` when rounding up the last chunk. */
+            uint8_t chunk[16384];
+            ssize_t n = read(ctx->ep1_fd, chunk, req_len);
+            if (n < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == ESHUTDOWN || errno == ENODEV) {
+                    struct timespec ts = {0, 20 * 1000 * 1000};
+                    nanosleep(&ts, NULL);
+                    pthread_mutex_lock(ctx->gud_lock);
+                    bool still_active = ctx->gud_xfer->active;
+                    pthread_mutex_unlock(ctx->gud_lock);
+                    if (!still_active) {
+                        aborted = true;
+                        break;
+                    }
+                    continue;
+                }
+                fprintf(stderr, "[dl165d] GUD EP1 read error: %s\n", strerror(errno));
+                aborted = true;
+                break;
+            }
+            if (n == 0) {
+                continue;
+            }
+            size_t copy_n = (size_t)n;
+            if (copy_n > rem) {
+                copy_n = rem;
+            }
+            memcpy(xfer_buf + received, chunk, copy_n);
+            received += (uint32_t)copy_n;
+            if (!logged_first_rx) {
+                fprintf(stderr, "[dl165d] First GUD EP1 bulk chunk received (%zd bytes)!\n", n);
+                logged_first_rx = true;
+            }
+
+            /* Bail out cleanly if EP0 cancelled or re-armed this transfer. */
+            pthread_mutex_lock(ctx->gud_lock);
+            bool still_active = ctx->gud_xfer->active;
+            if (still_active) {
+                ctx->gud_xfer->received_len = received;
+            }
+            pthread_mutex_unlock(ctx->gud_lock);
+            if (!still_active) {
+                aborted = true;
+                break;
+            }
+        }
+
+        if (aborted || !g_running || received < xfer.expected_wire_len) {
+            continue;
+        }
+
+        bool is_lz4 = (xfer.compression == GUD_COMPRESSION_LZ4);
+
+        pthread_mutex_lock(ctx->gud_lock);
+        ctx->gud_xfer->active = false;
+        ctx->gud_proto->total_bulk_bytes += (uint64_t)xfer.expected_wire_len;
+        ctx->gud_proto->total_rects++;
+        if (is_lz4) {
+            ctx->gud_proto->total_lz4_rects++;
+        }
+#ifndef __ANDROID__
+        if (gud_proto_apply_rect(ctx->fb, xfer.x, xfer.y, xfer.width, xfer.height,
+                                 is_lz4, xfer_buf, xfer.expected_wire_len,
+                                 lz4_scratch, GUD_MAX_BUFFER_SIZE) == 0) {
+            ctx->fb->blanked = false;
+            publish_fb_to_shm(ctx->shm, ctx->fb);
+        } else {
+            fprintf(stderr, "[dl165d] Failed to apply GUD rect (%u,%u %ux%u lz4=%d len=%u)\n",
+                    xfer.x, xfer.y, xfer.width, xfer.height,
+                    is_lz4 ? 1 : 0, xfer.expected_wire_len);
+        }
+#endif
+        dl165_fb_t fb_snap = *ctx->fb;
+        pthread_mutex_unlock(ctx->gud_lock);
+
+        tcp_bridge_poll_accept(ctx->bridge, &fb_snap);
+        tcp_bridge_send_gud_rect(ctx->bridge, xfer.x, xfer.y, xfer.width, xfer.height,
+                                 is_lz4, xfer_buf, xfer.expected_wire_len);
+    }
+
+    free(lz4_scratch);
+    free(xfer_buf);
+    fprintf(stderr, "[dl165d] GUD EP1 bulk reader thread exiting.\n");
+    return NULL;
+}
+
+/*
+ * EP1 Bulk OUT Reader Thread (DL-165 mode):
  * Continuously reads 16 KB chunks sent by Linux `udl` (`udl_submit_urb`)
  * and decodes them into the shared RGB565 framebuffer (and optionally forwards
  * the raw `0xAF` stream over TCP to our Android receiver app).
@@ -629,7 +916,7 @@ static void print_usage(const char *prog)
     fprintf(stderr,
             "Usage:\n"
             "  %s --demo [--width W] [--height H]\n"
-            "  %s --ffs /dev/usb-ffs/dl165 [--udc-file PATH --udc UDC_NAME] [--tcp-port PORT] [--width W] [--height H] [--verbose]\n",
+            "  %s [--proto dl165|gud] --ffs /dev/usb-ffs/dl165 [--udc-file PATH --udc UDC_NAME] [--tcp-port PORT] [--width W] [--height H] [--verbose]\n",
             prog, prog);
 }
 
@@ -637,6 +924,7 @@ int main(int argc, char **argv)
 {
     bool demo_mode = false;
     bool verbose = false;
+    bool is_gud_mode = false;
     const char *ffs_dir = "/dev/usb-ffs/dl165";
     const char *udc_file = NULL;
     const char *udc_name = NULL;
@@ -649,6 +937,17 @@ int main(int argc, char **argv)
             demo_mode = true;
         } else if (strcmp(argv[i], "--verbose") == 0) {
             verbose = true;
+        } else if (strcmp(argv[i], "--proto") == 0 && i + 1 < argc) {
+            const char *p = argv[++i];
+            if (strcmp(p, "dl165") == 0) {
+                is_gud_mode = false;
+            } else if (strcmp(p, "gud") == 0) {
+                is_gud_mode = true;
+            } else {
+                fprintf(stderr, "[dl165d] Unknown protocol '%s' (expected 'dl165' or 'gud').\n", p);
+                print_usage(argv[0]);
+                return 1;
+            }
         } else if (strcmp(argv[i], "--ffs") == 0 && i + 1 < argc) {
             ffs_dir = argv[++i];
         } else if (strcmp(argv[i], "--udc-file") == 0 && i + 1 < argc) {
@@ -685,7 +984,17 @@ int main(int argc, char **argv)
     }
 
     dl165_proto_t proto;
-    dl165_proto_init(&proto, &fb, width, height, 60);
+    gud_proto_t gud_proto;
+    pthread_mutex_t gud_lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t gud_cond = PTHREAD_COND_INITIALIZER;
+    gud_xfer_state_t gud_xfer;
+    memset(&gud_xfer, 0, sizeof(gud_xfer));
+
+    if (is_gud_mode) {
+        gud_proto_init(&gud_proto, &fb, width, height, 60);
+    } else {
+        dl165_proto_init(&proto, &fb, width, height, 60);
+    }
 
     /* 1. Open FunctionFS control endpoint (`ep0`) and write descriptors + strings. */
     char ep0_path[256];
@@ -702,46 +1011,56 @@ int main(int argc, char **argv)
 
     /*
      * Write FunctionFS descriptors to ep0 with clean backward compatibility:
-     *   1. Try V2 + FUNCTIONFS_ALL_CTRL_RECIP (modern Linux 4.x+/Fedora).
-     *   2. If EINVAL/ENOSYS, try V2 with FS+HS only (Linux 3.18 mainline).
-     *   3. If still EINVAL, fall back to V1 (`FUNCTIONFS_DESCRIPTORS_MAGIC = 1`,
-     *      used by legacy Android `android_usb` f_fs drivers).
+     *   - In DL-165 mode: try V2 + FUNCTIONFS_ALL_CTRL_RECIP first (needed
+     *     for `udl.ko` device-recipient requests), then V2 FS+HS, then V1.
+     *   - In GUD mode: all requests are standard `USB_RECIP_INTERFACE`, so
+     *     use V2 FS+HS (no ALL_CTRL_RECIP) with legacy V1 fallback.
      */
-    if (write(ep0_fd, &g_ffs_descs, sizeof(g_ffs_descs)) != (ssize_t)sizeof(g_ffs_descs)) {
-        if (errno == EINVAL || errno == ENOSYS) {
-            struct dl165_ffs_descs v2_basic = g_ffs_descs;
-            v2_basic.header.flags = CPU_TO_LE32(FUNCTIONFS_HAS_FS_DESC | FUNCTIONFS_HAS_HS_DESC);
+    bool wrote_descs = false;
+    if (!is_gud_mode) {
+        if (write(ep0_fd, &g_ffs_descs, sizeof(g_ffs_descs)) == (ssize_t)sizeof(g_ffs_descs)) {
+            wrote_descs = true;
+        } else if (errno == EINVAL || errno == ENOSYS) {
             fprintf(stderr, "[dl165d] V2+ALL_CTRL_RECIP rejected (%s); trying V2 FS+HS...\n",
                     strerror(errno));
-            if (write(ep0_fd, &v2_basic, sizeof(v2_basic)) != (ssize_t)sizeof(v2_basic)) {
-                struct dl165_ffs_descs_v1 v1 = {
-                    .magic    = CPU_TO_LE32(FUNCTIONFS_DESCRIPTORS_MAGIC),
-                    .length   = CPU_TO_LE32(sizeof(struct dl165_ffs_descs_v1)),
-                    .fs_count = g_ffs_descs.fs_count,
-                    .hs_count = g_ffs_descs.hs_count,
-                    .fs_descs = g_ffs_descs.fs_descs,
-                    .hs_descs = g_ffs_descs.hs_descs,
-                };
-                fprintf(stderr, "[dl165d] V2 FS+HS rejected (%s); trying legacy V1...\n",
-                        strerror(errno));
-                if (write(ep0_fd, &v1, sizeof(v1)) != (ssize_t)sizeof(v1)) {
-                    perror("[dl165d] write(ep0 v1 descriptors)");
-                    close(ep0_fd);
-                    return 1;
-                }
-            }
         } else {
             perror("[dl165d] write(ep0 descriptors)");
             close(ep0_fd);
             return 1;
         }
     }
-    if (write(ep0_fd, &g_ffs_strings, sizeof(g_ffs_strings)) != (ssize_t)sizeof(g_ffs_strings)) {
+    if (!wrote_descs) {
+        struct dl165_ffs_descs v2_basic = g_ffs_descs;
+        v2_basic.header.flags = CPU_TO_LE32(FUNCTIONFS_HAS_FS_DESC | FUNCTIONFS_HAS_HS_DESC);
+        if (write(ep0_fd, &v2_basic, sizeof(v2_basic)) != (ssize_t)sizeof(v2_basic)) {
+            struct dl165_ffs_descs_v1 v1 = {
+                .magic    = CPU_TO_LE32(FUNCTIONFS_DESCRIPTORS_MAGIC),
+                .length   = CPU_TO_LE32(sizeof(struct dl165_ffs_descs_v1)),
+                .fs_count = g_ffs_descs.fs_count,
+                .hs_count = g_ffs_descs.hs_count,
+                .fs_descs = g_ffs_descs.fs_descs,
+                .hs_descs = g_ffs_descs.hs_descs,
+            };
+            fprintf(stderr, "[dl165d] V2 FS+HS rejected (%s); trying legacy V1...\n",
+                    strerror(errno));
+            if (write(ep0_fd, &v1, sizeof(v1)) != (ssize_t)sizeof(v1)) {
+                perror("[dl165d] write(ep0 v1 descriptors)");
+                close(ep0_fd);
+                return 1;
+            }
+        }
+    }
+    const void *strs = is_gud_mode ? (const void *)&g_gud_ffs_strings
+                                   : (const void *)&g_ffs_strings;
+    size_t strs_len = is_gud_mode ? sizeof(g_gud_ffs_strings)
+                                  : sizeof(g_ffs_strings);
+    if (write(ep0_fd, strs, strs_len) != (ssize_t)strs_len) {
         perror("[dl165d] write(ep0 strings)");
         close(ep0_fd);
         return 1;
     }
-    fprintf(stderr, "[dl165d] Registered FunctionFS descriptors on %s\n", ep0_path);
+    fprintf(stderr, "[dl165d] Registered FunctionFS descriptors on %s (proto=%s)\n",
+            ep0_path, is_gud_mode ? "gud" : "dl165");
 
     /* 2. Open Bulk OUT endpoint (`ep1`) created automatically by the kernel. */
     int ep1_fd = open(ep1_path, O_RDONLY);
@@ -751,9 +1070,9 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    /* 3. Optional TCP raw-stream bridge (for Android Emulator Phase 2). */
+    /* 3. Optional TCP raw-stream bridge (for Android Emulator Phase 2 & tablet UI). */
     tcp_bridge_t bridge;
-    if (tcp_bridge_init(&bridge, tcp_port) != 0) {
+    if (tcp_bridge_init(&bridge, tcp_port, is_gud_mode) != 0) {
         close(ep1_fd);
         close(ep0_fd);
         return 1;
@@ -761,15 +1080,21 @@ int main(int argc, char **argv)
 
     /* 4. Start EP1 reader thread before binding UDC so we never miss early URBs. */
     ep1_ctx_t ep1_ctx = {
-        .ep1_fd  = ep1_fd,
-        .proto   = &proto,
-        .fb      = &fb,
-        .shm     = shm,
-        .bridge  = &bridge,
-        .verbose = verbose,
+        .ep1_fd      = ep1_fd,
+        .is_gud_mode = is_gud_mode,
+        .proto       = is_gud_mode ? NULL : &proto,
+        .gud_proto   = is_gud_mode ? &gud_proto : NULL,
+        .gud_lock    = &gud_lock,
+        .gud_cond    = &gud_cond,
+        .gud_xfer    = &gud_xfer,
+        .fb          = &fb,
+        .shm         = shm,
+        .bridge      = &bridge,
+        .verbose     = verbose,
     };
     pthread_t ep1_tid;
-    if (pthread_create(&ep1_tid, NULL, ep1_reader_thread, &ep1_ctx) != 0) {
+    void *(*reader_fn)(void *) = is_gud_mode ? ep1_gud_reader_thread : ep1_reader_thread;
+    if (pthread_create(&ep1_tid, NULL, reader_fn, &ep1_ctx) != 0) {
         perror("[dl165d] pthread_create");
         close(ep1_fd);
         close(ep0_fd);
@@ -814,52 +1139,48 @@ int main(int argc, char **argv)
             fprintf(stderr, "[dl165d] USB event: BIND\n");
             break;
         case FUNCTIONFS_UNBIND:
-            fprintf(stderr, "[dl165d] USB event: UNBIND — clearing screen\n");
-            if (fb.pixels && fb.width > 0U && fb.height > 0U) {
-                memset(fb.pixels, 0, (size_t)fb.width * (size_t)fb.height * sizeof(uint16_t));
+        case FUNCTIONFS_DISABLE:
+        case FUNCTIONFS_SUSPEND: {
+            const char *ev_name = (ev.type == FUNCTIONFS_UNBIND) ? "UNBIND" :
+                                  (ev.type == FUNCTIONFS_DISABLE) ? "DISABLE" : "SUSPEND";
+            fprintf(stderr, "[dl165d] USB event: %s — clearing screen\n", ev_name);
+            if (is_gud_mode) {
+                pthread_mutex_lock(&gud_lock);
+                gud_xfer.active = false;
+                if (fb.pixels && fb.width > 0U && fb.height > 0U) {
+                    memset(fb.pixels, 0, (size_t)fb.width * (size_t)fb.height * sizeof(uint16_t));
+                }
+                fb.blanked = true;
+                fb.has_dirty = true;
+                fb.dirty_x1 = 0U;
+                fb.dirty_y1 = 0U;
+                fb.dirty_x2 = fb.width;
+                fb.dirty_y2 = fb.height;
+                publish_fb_to_shm(shm, &fb);
+                pthread_mutex_unlock(&gud_lock);
+                tcp_bridge_send_gud_blank(&bridge, true);
+            } else {
+                if (fb.pixels && fb.width > 0U && fb.height > 0U) {
+                    memset(fb.pixels, 0, (size_t)fb.width * (size_t)fb.height * sizeof(uint16_t));
+                }
+                fb.blanked = true;
+                fb.has_dirty = true;
+                fb.dirty_x1 = 0U;
+                fb.dirty_y1 = 0U;
+                fb.dirty_x2 = fb.width;
+                fb.dirty_y2 = fb.height;
+                publish_fb_to_shm(shm, &fb);
+                tcp_bridge_send_blank(&bridge, true);
             }
-            fb.blanked = true;
-            fb.has_dirty = true;
-            fb.dirty_x1 = 0U;
-            fb.dirty_y1 = 0U;
-            fb.dirty_x2 = fb.width;
-            fb.dirty_y2 = fb.height;
-            publish_fb_to_shm(shm, &fb);
-            tcp_bridge_send_blank(&bridge, true);
             break;
+        }
         case FUNCTIONFS_ENABLE:
             fprintf(stderr, "[dl165d] USB event: ENABLE (host configured interface!)\n");
-            fb.blanked = false;
-            publish_fb_to_shm(shm, &fb);
-            tcp_bridge_send_blank(&bridge, false);
-            break;
-        case FUNCTIONFS_DISABLE:
-            fprintf(stderr, "[dl165d] USB event: DISABLE — clearing screen\n");
-            if (fb.pixels && fb.width > 0U && fb.height > 0U) {
-                memset(fb.pixels, 0, (size_t)fb.width * (size_t)fb.height * sizeof(uint16_t));
+            if (!is_gud_mode) {
+                fb.blanked = false;
+                publish_fb_to_shm(shm, &fb);
+                tcp_bridge_send_blank(&bridge, false);
             }
-            fb.blanked = true;
-            fb.has_dirty = true;
-            fb.dirty_x1 = 0U;
-            fb.dirty_y1 = 0U;
-            fb.dirty_x2 = fb.width;
-            fb.dirty_y2 = fb.height;
-            publish_fb_to_shm(shm, &fb);
-            tcp_bridge_send_blank(&bridge, true);
-            break;
-        case FUNCTIONFS_SUSPEND:
-            fprintf(stderr, "[dl165d] USB event: SUSPEND — clearing screen\n");
-            if (fb.pixels && fb.width > 0U && fb.height > 0U) {
-                memset(fb.pixels, 0, (size_t)fb.width * (size_t)fb.height * sizeof(uint16_t));
-            }
-            fb.blanked = true;
-            fb.has_dirty = true;
-            fb.dirty_x1 = 0U;
-            fb.dirty_y1 = 0U;
-            fb.dirty_x2 = fb.width;
-            fb.dirty_y2 = fb.height;
-            publish_fb_to_shm(shm, &fb);
-            tcp_bridge_send_blank(&bridge, true);
             break;
         case FUNCTIONFS_RESUME:
             fprintf(stderr, "[dl165d] USB event: RESUME\n");
@@ -871,7 +1192,85 @@ int main(int argc, char **argv)
             uint16_t wLength = CPU_TO_LE16(req->wLength);
             bool is_in = (req->bRequestType & USB_DIR_IN) != 0;
 
-            uint8_t reply[512];
+            /* 4 KB buffer covers GUD GET_CONNECTOR_MODES (3072 B) and EDID (2048 B). */
+            uint8_t reply[4096];
+
+            if (is_gud_mode) {
+                if (is_in) {
+                    pthread_mutex_lock(&gud_lock);
+                    int rc = gud_proto_handle_ep0_in(&gud_proto,
+                                                     req->bRequestType,
+                                                     req->bRequest,
+                                                     wValue, wIndex, wLength,
+                                                     reply, sizeof(reply));
+                    pthread_mutex_unlock(&gud_lock);
+                    if (rc < 0) {
+                        fprintf(stderr, "[dl165d] GUD stall EP0 IN: type=0x%02x req=0x%02x val=0x%04x idx=0x%04x len=%u\n",
+                                req->bRequestType, req->bRequest, wValue, wIndex, wLength);
+                        (void)read(ep0_fd, reply, 0);
+                    } else {
+                        if (verbose && req->bRequest != GUD_REQ_GET_STATUS) {
+                            fprintf(stderr, "[dl165d] GUD EP0 IN:  req=0x%02x val=0x%04x len=%u -> %d B\n",
+                                    req->bRequest, wValue, wLength, rc);
+                        }
+                        if (write(ep0_fd, reply, (size_t)rc) < 0) {
+                            perror("[dl165d] GUD EP0 IN write");
+                        }
+                    }
+                } else {
+                    size_t to_read = (wLength < sizeof(reply)) ? wLength : sizeof(reply);
+                    ssize_t got = read(ep0_fd, reply, to_read);
+                    if (got < 0) {
+                        perror("[dl165d] GUD EP0 OUT read");
+                    } else {
+                        pthread_mutex_lock(&gud_lock);
+                        int evt = gud_proto_handle_ep0_out(&gud_proto,
+                                                           req->bRequestType,
+                                                           req->bRequest,
+                                                           wValue, wIndex,
+                                                           reply, (size_t)got);
+                        bool do_mode = false;
+                        bool do_blank = false;
+                        uint32_t mw = fb.width, mh = fb.height;
+                        bool is_blank = fb.blanked;
+                        if (evt == GUD_EVT_BUFFER_ARMED) {
+                            gud_xfer.x = gud_proto.pending_buf.x;
+                            gud_xfer.y = gud_proto.pending_buf.y;
+                            gud_xfer.width = gud_proto.pending_buf.width;
+                            gud_xfer.height = gud_proto.pending_buf.height;
+                            gud_xfer.uncompressed_len = gud_proto.pending_buf.length;
+                            gud_xfer.expected_wire_len = gud_proto.pending_buf.wire_length;
+                            gud_xfer.received_len = 0U;
+                            gud_xfer.compression = gud_proto.pending_buf.compression;
+                            gud_xfer.active = true;
+                            pthread_cond_signal(&gud_cond);
+                        } else if (evt == GUD_EVT_MODE_CHANGED) {
+                            publish_fb_to_shm(shm, &fb);
+                            mw = fb.width;
+                            mh = fb.height;
+                            do_mode = true;
+                        } else if (evt == GUD_EVT_BLANK_CHANGED) {
+                            publish_fb_to_shm(shm, &fb);
+                            is_blank = fb.blanked;
+                            do_blank = true;
+                        }
+                        pthread_mutex_unlock(&gud_lock);
+
+                        if (verbose && req->bRequest != GUD_REQ_SET_BUFFER) {
+                            fprintf(stderr, "[dl165d] GUD EP0 OUT: req=0x%02x val=0x%04x len=%u (got=%zd B) evt=%d\n",
+                                    req->bRequest, wValue, wLength, got, evt);
+                        }
+                        if (do_mode) {
+                            tcp_bridge_send_gud_mode(&bridge, mw, mh);
+                        }
+                        if (do_blank) {
+                            tcp_bridge_send_gud_blank(&bridge, is_blank);
+                        }
+                    }
+                }
+                break;
+            }
+
             int rc = dl165_proto_handle_ep0(&proto,
                                             req->bRequestType,
                                             req->bRequest,
@@ -935,6 +1334,10 @@ int main(int argc, char **argv)
 
     /* Clean shutdown: unbind UDC first so host sees a clean unplug and EP1 read returns. */
     g_running = 0;
+    pthread_mutex_lock(&gud_lock);
+    pthread_cond_broadcast(&gud_cond);
+    pthread_mutex_unlock(&gud_lock);
+
     if (udc_file) {
         /* Android's `android_usb/android0/enable` disables with "0"; configfs UDC uses "\n". */
         const char *unbind_val = (udc_name && strcmp(udc_name, "1") == 0) ? "0" : "\n";
@@ -948,13 +1351,20 @@ int main(int argc, char **argv)
 
     tcp_bridge_close(&bridge);
     close(ep0_fd);
-    dl165_proto_destroy(&proto);
+    if (is_gud_mode) {
+        fprintf(stderr, "[dl165d] Shutdown complete (GUD). Bulk bytes=%llu rects=%llu lz4_rects=%llu ep0_reqs=%llu\n",
+                (unsigned long long)gud_proto.total_bulk_bytes,
+                (unsigned long long)gud_proto.total_rects,
+                (unsigned long long)gud_proto.total_lz4_rects,
+                (unsigned long long)gud_proto.total_ep0_reqs);
+    } else {
+        dl165_proto_destroy(&proto);
+        fprintf(stderr, "[dl165d] Shutdown complete. Bulk bytes=%llu cmds=%llu pixels=%llu unknown=%llu\n",
+                (unsigned long long)proto.total_bulk_bytes,
+                (unsigned long long)proto.total_commands,
+                (unsigned long long)proto.total_pixels_written,
+                (unsigned long long)proto.unknown_opcodes);
+    }
     destroy_shared_fb(shm);
-
-    fprintf(stderr, "[dl165d] Shutdown complete. Bulk bytes=%llu cmds=%llu pixels=%llu unknown=%llu\n",
-            (unsigned long long)proto.total_bulk_bytes,
-            (unsigned long long)proto.total_commands,
-            (unsigned long long)proto.total_pixels_written,
-            (unsigned long long)proto.unknown_opcodes);
     return 0;
 }
