@@ -372,7 +372,7 @@ static void run_gud_session(int sock, const uint8_t probe[4],
             double mbps = (double)bytes_this_sec / (1024.0 * 1024.0);
             char msg[160];
             if (fb->blanked) {
-                snprintf(msg, sizeof(msg), "USB disconnected — waiting for host...");
+                snprintf(msg, sizeof(msg), "Display off / standby — waiting for host...");
             } else {
                 snprintf(msg, sizeof(msg), "GUD LIVE • %ux%u • %u fps • %.2f MiB/s",
                          fb->width, fb->height, frames_this_sec, mbps);
@@ -554,7 +554,7 @@ static void *receiver_thread_main(void *arg)
                          frames_this_sec, mbps);
                 }
                 if (fb.blanked) {
-                    snprintf(msg, sizeof(msg), "USB disconnected — waiting for host...");
+                    snprintf(msg, sizeof(msg), "Display off / standby — waiting for host...");
                 } else {
                     snprintf(msg, sizeof(msg), "DL-165 LIVE • %ux%u • %u fps • %.2f MiB/s",
                              fb.width, fb.height, frames_this_sec, mbps);

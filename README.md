@@ -57,7 +57,11 @@ Supports **two native USB display protocols** from a single daemon and Android a
 - **Phase 2 (Android 11 NDK Receiver):** Done (dual-ABI APK with tear-free `poll()` frame coalescing, 4-way sensor auto-rotation, USB mode bar, and on-HUD Brightness/Contrast controls).
 - **Phase 3 (Windows 11 Native DisplayLink `11.5.6380.0`):** **Verified on real Fire HD 10** — full Windows EP0 (`0x5F`/`0x05`/`0x06`/`0x02`/`0x03`/`0x04`/`0x14`), `0xAF 0xE0`/`0x78` 512-entry Huffman decoder, 8-bit plane sync, Huffman cache replay, and 16 MiB double-buffered VRAM (`unk=0`).
 - **Phase 4 (`suez` `3.18.140` Hardware Bring-Up):** **Verified on real Fire HD 10** — patched EP0 forwarding + MT8173 MU3D deferred-OUT stall fix + `ffs_ep0_complete()` status fix + 0-byte EP0 IN ZLP fix, 16 KB EP1 reads for MU3D 16-bit QMU safety (`3.3%` CPU, `3.6 MB` RAM, 0 DMA errors), persistent `/vendor` install with one-tap app controls, screen clearing on disconnect/suspend, and host hotplug udev rule.
-- **Phase 5 (Universal Rooted Android Support — Planned):** ConfigFS auto-detection, Magisk/KernelSU module with SELinux Enforcing policy, 32-bit `armeabi-v7a` support, and in-app resolution picker.
+- **Phase 5 (Universal Rooted Android Support & Packaging):** **DONE!**
+  - ConfigFS (`/config/usb_gadget/g1`) + legacy `android_usb` auto-detection in `scripts/tablet/dl165_ctl.sh` and `daemon/dl165_ctl_srv.c` (preserving original VID/PID on restore).
+  - Flashable **Magisk / KernelSU** module (`magisk-module/`) with live SELinux Enforcing `sepolicy.rule`, boot `service.sh`, and `scripts/build-release.sh` packager.
+  - 32-bit **`armeabi-v7a`** ABI added to both `build-android-daemon.sh` and `build-apk.sh` (tri-ABI APK: `x86_64` + `arm64-v8a` + `armeabi-v7a`).
+  - In-app **Resolution** preset row (`1280×800`, `1600×900`, `1920×1080`, `1920×1200`) in `MainActivity.java` with automatic portrait swapping and clearer standby HUD wording.
 - **Phase 6 (GUD Generic USB Display & Open-Source Release):** **DONE & VERIFIED ON REAL FIRE HD 10 (`suez`) + MAINLINE LINUX 7.0 `gud.ko`!**
   - Added `core/lz4_block.{h,c}`, `core/usbdisp_ipc.h`, `core/gud_proto.{h,c}`, `tests/test_gud_proto.c`, `tools/gud_host_sim.c`, `--gud`/`--gud-test` in `scripts/setup_dummy_gadget.sh`, `--proto gud` in `daemon/dl165d.c`, `"gud"` in `daemon/dl165_ctl_srv.c` and `scripts/tablet/dl165_ctl.sh`, `"GUD1"` auto-detection in `android-app/jni/jni_bridge.c`, and the **GUD** button in `MainActivity.java`.
   - Fixed two real-hardware `suez` `3.18.140` bugs in [kernel-suez/0001-usb-gadget-dl165-ep0-forwarding.patch](kernel-suez/0001-usb-gadget-dl165-ep0-forwarding.patch): (1) `f_fs.c` `ffs_ep0_complete()` now sets `ffs->ep0req_status = req->status ? req->status : req->actual;` (fixing `read(ep0)` returning `0` on EP0 OUT payloads), and (2) `musb_gadget_ep0.c` `ep0_txstate()` allows 0-byte EP0 IN ZLPs (plus a 10-byte dummy property fallback in `core/gud_proto.c` for unpatched MTK kernels).
@@ -125,13 +129,17 @@ sudo ./scripts/teardown_dummy_gadget.sh
   adb -s <SERIAL> shell am start -n com.firehd10.dl165/.MainActivity
   ```
 
-### 5. Rebuild ARM64 Daemon & Dual-ABI Android APK (in `dl165-android`)
+### 5. Build Distributable Release (Magisk/KernelSU Zip + Tri-ABI APK)
 ```bash
-./scripts/dev-shell.sh android
-# inside container:
-./scripts/build-android-daemon.sh
-./android-app/build-apk.sh
+docker build --target android-build -t dl165-android-build .
+docker run --rm --user 1000:1000 -e HOME=/tmp \
+  -v "$PWD:/workspace" -w /workspace dl165-android-build \
+  ./scripts/build-release.sh v1.0.0
 ```
+Outputs in `dist/`:
+- `usb-display-gadget-magisk-v1.0.0.zip` — Flash in **Magisk** or **KernelSU** and reboot (bundles both `arm64-v8a` & `armeabi-v7a` binaries, auto-detects ConfigFS vs `android_usb`, includes `sepolicy.rule`).
+- `usb-display-gadget-v1.0.0.apk` — Tri-ABI signed Android app (`x86_64`, `arm64-v8a`, `armeabi-v7a`).
+- `SHA256SUMS.txt` — Checksums for both release artifacts.
 
 ### 6. Local Windows 11 KVM Debug VM (Optional)
 ```bash

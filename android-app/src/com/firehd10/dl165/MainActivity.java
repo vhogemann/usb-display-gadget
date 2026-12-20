@@ -90,6 +90,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private Button btnAdb;
     private Button btnAutoRot;
 
+    private static final String[] RES_PRESETS = {
+            "1280x800", "1600x900", "1920x1080", "1920x1200"
+    };
+    private final Button[] resButtons = new Button[RES_PRESETS.length];
+    private String currentRes = "1280x800";
+
     private SeekBar seekBrightness;
     private TextView tvBrightnessVal;
     private SeekBar seekContrast;
@@ -179,6 +185,18 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             btnAutoRot.setAlpha(1.0f);
             btnAutoRot.setBackgroundColor(autoRotate ? 0xDD1E8E3E : 0xAA2A2A2A);
         }
+        updateResHighlights(currentRes);
+    }
+
+    private void updateResHighlights(String res) {
+        currentRes = res;
+        for (int i = 0; i < RES_PRESETS.length; i++) {
+            Button b = resButtons[i];
+            if (b != null) {
+                b.setAlpha(1.0f);
+                b.setBackgroundColor(RES_PRESETS[i].equals(res) ? 0xDD00897B : 0xAA2A2A2A);
+            }
+        }
     }
 
     private void applyAutoRotateState() {
@@ -231,7 +249,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         ctlExecutor.execute(() -> {
             String resultMode = currentMode;
             String resultOrient = daemonOrient;
+            String resultRes = currentRes;
             boolean gotOrient = false;
+            boolean gotRes = false;
             try (Socket s = new Socket()) {
                 s.connect(new InetSocketAddress(DEFAULT_HOST, CTL_PORT), 1500);
                 s.setSoTimeout(6000);
@@ -250,17 +270,26 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         resultOrient = parts[2];
                         gotOrient = true;
                     }
+                    if (parts.length >= 4) {
+                        resultRes = parts[3];
+                        gotRes = true;
+                    }
                 }
             } catch (Exception e) {
                 resultMode = "no-ctl";
             }
             final String finalMode = resultMode;
             final String finalOrient = resultOrient;
+            final String finalRes = resultRes;
             final boolean finalGotOrient = gotOrient;
+            final boolean finalGotRes = gotRes;
             uiHandler.post(() -> {
                 if (finalGotOrient) {
                     daemonOrient = finalOrient;
                     daemonOrientKnown = true;
+                }
+                if (finalGotRes) {
+                    currentRes = finalRes;
                 }
                 updateButtonHighlights(finalMode);
                 if (checkOrientAfter && autoRotate && finalGotOrient) {
@@ -317,14 +346,60 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         return row;
     }
 
+    private LinearLayout buildResolutionRow() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        rowLp.setMargins(0, 12, 0, 0);
+        row.setLayoutParams(rowLp);
+
+        TextView label = new TextView(this);
+        label.setText("Resolution");
+        label.setTextColor(Color.WHITE);
+        label.setTextSize(14f);
+        label.setWidth(140);
+        row.addView(label);
+
+        for (int i = 0; i < RES_PRESETS.length; i++) {
+            final String preset = RES_PRESETS[i];
+            Button btn = new Button(this);
+            btn.setText(preset.replace("x", "×"));
+            btn.setAllCaps(false);
+            btn.setTextSize(13f);
+            btn.setTextColor(Color.WHITE);
+            btn.setPadding(16, 10, 16, 10);
+            btn.setMinimumHeight(56);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT);
+            lp.setMargins(8, 0, 0, 0);
+            btn.setLayoutParams(lp);
+            btn.setOnClickListener(v -> {
+                btn.setAlpha(0.6f);
+                sendCtlCommand("res_" + preset, false);
+            });
+            resButtons[i] = btn;
+            row.addView(btn);
+        }
+        updateResHighlights(currentRes);
+        return row;
+    }
+
     private LinearLayout buildControlsPanel() {
+        LinearLayout outer = new LinearLayout(this);
+        outer.setOrientation(LinearLayout.VERTICAL);
+        outer.setGravity(Gravity.CENTER_HORIZONTAL);
+        outer.setBackgroundColor(0xCC141414);
+        outer.setPadding(28, 16, 28, 16);
+        /* Consume touches so slider drags / preset taps do not dismiss the HUD. */
+        outer.setClickable(true);
+
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.HORIZONTAL);
         panel.setGravity(Gravity.CENTER_VERTICAL);
-        panel.setBackgroundColor(0xCC141414);
-        panel.setPadding(28, 16, 28, 16);
-        /* Consume touches so slider drags do not bubble to root and dismiss the HUD. */
-        panel.setClickable(true);
 
         LinearLayout sliders = new LinearLayout(this);
         sliders.setOrientation(LinearLayout.VERTICAL);
@@ -416,7 +491,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         });
         panel.addView(btnReset);
 
-        return panel;
+        outer.addView(panel);
+        outer.addView(buildResolutionRow());
+        return outer;
     }
 
     @Override

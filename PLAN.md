@@ -235,7 +235,8 @@ Reference source: Linux kernel `drivers/gpu/drm/udl/` (`udl_drv.c`, `udl_main.c`
    - Installed `/vendor/bin/dl165d`, `/vendor/bin/dl165_ctl_srv` (loopback `127.0.0.1:5566`, 0% idle CPU), `/vendor/bin/dl165_ctl.sh`, and `/vendor/etc/init/dl165.rc` persistently on the tablet, wired to one-tap **USB Display (`17e9:02ee`)**, **Test Mode (`1d6b:0165`)**, and **USB ADB (`1949:0288`)** buttons in `MainActivity.java`.
    - Kept `kernel-suez/boot_backup.img`, `kernel-suez/boot_fastboot.py` (`FACTFACT` MT8173 preloader handshake), and TWRP 3.6.1 on `recovery_x` (`mmcblk0p12`) with `persist.sys.recovery_update=false`.
 
-## 8. Next Milestone — Phase 5: Universal Rooted Android Support
+## 8. Completed Milestone — Phase 5: Universal Rooted Android Support
+**Status: COMPLETE (ConfigFS + `android_usb` auto-detect, Magisk/KernelSU module, `armeabi-v7a`, resolution picker, and `scripts/build-release.sh` built & verified).**
 **Goal:** Package `usb-display-gadget` so it runs cleanly across other rooted Android phones and tablets without device-specific `/vendor` edits or kernel builds where unnecessary.
 
 ### Target Device Tiers

@@ -1,7 +1,9 @@
 # Build outputs
 /build/
 /build-android-arm64/
+/build-android-armv7/
 /android-app/build/
+/dist/
 
 # Local debug signing key (build-apk.sh regenerates it if missing)
 /android-app/.debug.keystore

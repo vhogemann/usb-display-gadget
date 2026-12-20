@@ -1,0 +1,6 @@
+id=usb_display_gadget
+name=USB Display Gadget (DL-165 & GUD)
+version=v1.0.0
+versionCode=100
+author=Victor Hogemann
+description=Turns a rooted Android device into a plug-and-play USB 2.0 external monitor (DisplayLink DL-165 and Linux GUD with LZ4). Auto-detects ConfigFS (4.14+) and legacy android_usb (3.18/4.4).

@@ -1,0 +1,30 @@
+# Live SELinux Enforcing policy rules for USB Display Gadget (Magisk / KernelSU).
+# Allows the root control daemon (`dl165_ctl_srv`) and `dl165d` to mount
+# FunctionFS, configure ConfigFS / legacy android_usb gadgets, and listen on
+# loopback TCP ports 5565/5566 while leaving normal Android security intact.
+
+# FunctionFS mount & EP0/EP1 read/write
+allow su functionfs filesystem { mount unmount remount getattr }
+allow su functionfs dir { create getattr open read search write add_name remove_name mounton }
+allow su functionfs file { create getattr open read write ioctl }
+
+# ConfigFS USB gadget reconfiguration (modern Android 4.14+)
+allow su configfs dir { create rmdir getattr open read search write add_name remove_name }
+allow su configfs file { create getattr open read write }
+allow su configfs lnk_file { create unlink getattr read }
+
+# Legacy android_usb sysfs & USB device node access (3.18 / 4.4 kernels)
+allow su sysfs_usb dir { getattr open read search }
+allow su sysfs_usb file { getattr open read write }
+allow su sysfs file { getattr open read write }
+allow su usb_device chr_file { getattr open read write ioctl }
+
+# Loopback TCP IPC (127.0.0.1:5565 stream bridge & 127.0.0.1:5566 mode helper)
+allow su self tcp_socket { create bind listen accept read write getopt setopt shutdown }
+allow su node tcp_socket { node_bind }
+allow su port tcp_socket { name_bind name_connect }
+
+# Allow untrusted Android app (com.firehd10.dl165) to connect to localhost sockets
+allow untrusted_app self tcp_socket { create connect read write getopt setopt shutdown }
+allow untrusted_app_29 self tcp_socket { create connect read write getopt setopt shutdown }
+allow untrusted_app_30 self tcp_socket { create connect read write getopt setopt shutdown }

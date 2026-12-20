@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # build-apk.sh — Fast, zero-Gradle Android 11 APK builder (runs inside dl165-android).
 #
-# Builds BOTH native ABIs:
-#   - x86_64     (for the suez_api30 Android 11 KVM emulator)
-#   - arm64-v8a  (for the real Amazon Fire HD 10 / suez hardware!)
+# Builds ALL native ABIs:
+#   - x86_64       (for the suez_api30 Android 11 KVM emulator)
+#   - arm64-v8a    (for modern 64-bit phones & tablets, incl. Fire HD 10 / suez)
+#   - armeabi-v7a  (for older 32-bit Android tablets & phones)
 #
 # Output: android-app/build/dl165-display.apk
 set -euo pipefail
@@ -19,8 +20,8 @@ TOOLCHAIN="${NDK}/build/cmake/android.toolchain.cmake"
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR/classes" "$OUT_DIR/dex" "$OUT_DIR/apk_stage/lib"
 
-# 1. Cross-compile libdl165_android.so for both x86_64 (emulator) and arm64-v8a (Fire HD 10)
-for ABI in x86_64 arm64-v8a; do
+# 1. Cross-compile libdl165_android.so for x86_64, arm64-v8a, and armeabi-v7a
+for ABI in x86_64 arm64-v8a armeabi-v7a; do
   echo "==> Building native library for ${ABI}..."
   cmake -S "${APP_DIR}/jni" -B "${OUT_DIR}/native-${ABI}" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="${TOOLCHAIN}" \
