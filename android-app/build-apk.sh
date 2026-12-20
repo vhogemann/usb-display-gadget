@@ -48,14 +48,17 @@ echo "==> Converting classes to DEX..."
   --output "${OUT_DIR}/dex" \
   $(find "${OUT_DIR}/classes" -name '*.class')
 
-# 4. Package AndroidManifest.xml with aapt2
+# 4. Compile icon resources & package AndroidManifest.xml with aapt2
+echo "==> Compiling Android resources..."
+"${BUILD_TOOLS}/aapt2" compile --dir "${APP_DIR}/res" -o "${OUT_DIR}/res.zip"
 echo "==> Linking APK resources & manifest..."
 "${BUILD_TOOLS}/aapt2" link \
   -I "${PLATFORM_JAR}" \
   --manifest "${APP_DIR}/AndroidManifest.xml" \
   --min-sdk-version 26 \
   --target-sdk-version 30 \
-  -o "${OUT_DIR}/unsigned.apk"
+  -o "${OUT_DIR}/unsigned.apk" \
+  "${OUT_DIR}/res.zip"
 
 # 5. Add classes.dex and native .so libraries into the APK (using Python's stdlib zipfile)
 cp "${OUT_DIR}/dex/classes.dex" "${OUT_DIR}/apk_stage/classes.dex"
