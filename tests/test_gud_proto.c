@@ -115,7 +115,30 @@ static void test_lz4_basic_and_rle(void)
     }
     assert(out[276] == 0xAA);
 
-    printf("  [PASS] lz4_block_decompress (literals, back-ref, RLE1/2, ext lengths)\n");
+    /* 8. Long RLE fast paths: offset=1 (37 B), offset=2 (35 B odd), offset=4 (35 B odd). */
+    const uint8_t rle1_long[] = { 0x1F, 0x5A, 0x01, 0x00, 17 }; /* 1 + (15+4+17) = 37 */
+    n = lz4_block_decompress(rle1_long, sizeof(rle1_long), out, sizeof(out));
+    assert(n == 37);
+    for (int i = 0; i < 37; i++) {
+        assert(out[i] == 0x5A);
+    }
+
+    const uint8_t rle2_long[] = { 0x2F, 0x34, 0x12, 0x02, 0x00, 14 }; /* 2 + (19+14) = 35 */
+    n = lz4_block_decompress(rle2_long, sizeof(rle2_long), out, sizeof(out));
+    assert(n == 35);
+    for (int i = 0; i < 35; i++) {
+        assert(out[i] == ((i & 1) ? 0x12 : 0x34));
+    }
+
+    const uint8_t rle4_long[] = { 0x4F, 0x11, 0x22, 0x33, 0x44, 0x04, 0x00, 12 }; /* 4 + (19+12) = 35 */
+    n = lz4_block_decompress(rle4_long, sizeof(rle4_long), out, sizeof(out));
+    assert(n == 35);
+    const uint8_t pat4[4] = { 0x11, 0x22, 0x33, 0x44 };
+    for (int i = 0; i < 35; i++) {
+        assert(out[i] == pat4[i & 3]);
+    }
+
+    printf("  [PASS] lz4_block_decompress (literals, back-ref, RLE1/2/4 fast paths, ext lengths)\n");
 }
 
 static void test_lz4_errors(void)
@@ -451,6 +474,29 @@ static void test_gud_ep0_out_and_apply_rect(void)
                                 bad_lz4, sizeof(bad_lz4), scratch, sizeof(scratch)) == -1);
     assert(gud_proto_apply_rect(&fb, 1279U, 0U, 4U, 2U, false,
                                 raw_rect, 16U, NULL, 0U) == -1);
+
+    /* Direct-to-framebuffer full-width LZ4 decode (1280x4 = 10240 bytes, scratch=NULL). */
+    const size_t full_bytes = 1280U * 4U * 2U; /* 10240 B */
+    size_t match_rem = (full_bytes - 2U) - 19U;
+    uint8_t full_lz4[5U + 64U];
+    size_t p = 0U;
+    full_lz4[p++] = 0x2F;
+    full_lz4[p++] = 0xE0; /* RGB565 0x07E0 (green) LE */
+    full_lz4[p++] = 0x07;
+    full_lz4[p++] = 0x02; /* offset = 2 */
+    full_lz4[p++] = 0x00;
+    while (match_rem >= 255U) {
+        full_lz4[p++] = 0xFFU;
+        match_rem -= 255U;
+    }
+    full_lz4[p++] = (uint8_t)match_rem;
+    dl165_fb_reset_dirty(&fb);
+    assert(gud_proto_apply_rect(&fb, 0U, 10U, 1280U, 4U, true,
+                                full_lz4, p, NULL, 0U) == 0);
+    assert(fb.pixels[10U * 1280U + 0U] == 0x07E0U);
+    assert(fb.pixels[13U * 1280U + 1279U] == 0x07E0U);
+    assert(fb.has_dirty && fb.dirty_x1 == 0U && fb.dirty_y1 == 10U &&
+           fb.dirty_x2 == 1280U && fb.dirty_y2 == 14U);
 
     /* SET_DISPLAY_ENABLE(0) blanks & clears pixels; (1) unblanks. */
     uint8_t off = 0U;

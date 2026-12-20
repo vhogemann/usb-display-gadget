@@ -38,10 +38,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+
+/*
+ * 32 KB EP1 bulk read chunk: exact multiple of 512 B High-Speed packet size,
+ * safely inside MediaTek MT8173 QMU's 16-bit (65,535 B) GPD length field and
+ * halves syscall/interrupt overhead vs 16 KB on full-screen frames.
+ */
+#define DL165_EP1_CHUNK_SIZE 32768U
 
 #include "dl165_proto.h"
 #include "edid.h"
@@ -517,6 +525,8 @@ static void tcp_bridge_poll_accept(tcp_bridge_t *br, const dl165_fb_t *fb)
     }
     int one = 1;
     (void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    int sndbuf = 4 * 1024 * 1024;
+    (void)setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
     br->client_fd = cfd;
     fprintf(stderr, "[dl165d] TCP bridge client connected! Replaying mode %ux%u (%s)\n",
             fb->width, fb->height, br->is_gud_mode ? "GUD" : "DL-165");
@@ -575,6 +585,7 @@ typedef struct {
 /* Shared context passed to the EP1 bulk reader thread. */
 typedef struct {
     int               ep1_fd;
+    const char       *ep1_path;
     bool              is_gud_mode;
     dl165_proto_t    *proto;
     gud_proto_t      *gud_proto;
@@ -589,10 +600,41 @@ typedef struct {
 } ep1_ctx_t;
 
 /*
+ * Reopen `ep1` after ESHUTDOWN/ENODEV so FunctionFS clears any sticky
+ * `epfile->error` flag left behind by a USB suspend or unplug (stops kernel
+ * `ffs_epfile_io` ratelimit spam on legacy Android 3.18 kernels).
+ */
+static void reopen_ep1_fd(ep1_ctx_t *ctx)
+{
+    if (!ctx->ep1_path || !g_running) {
+        return;
+    }
+    pthread_mutex_lock(ctx->gud_lock);
+    int old_fd = ctx->ep1_fd;
+    ctx->ep1_fd = -1;
+    pthread_mutex_unlock(ctx->gud_lock);
+    if (old_fd >= 0) {
+        close(old_fd);
+    }
+
+    int new_fd = open(ctx->ep1_path, O_RDONLY);
+    if (new_fd < 0) {
+        return;
+    }
+    if (!g_running) {
+        close(new_fd);
+        return;
+    }
+    pthread_mutex_lock(ctx->gud_lock);
+    ctx->ep1_fd = new_fd;
+    pthread_mutex_unlock(ctx->gud_lock);
+}
+
+/*
  * EP1 Bulk OUT Reader Thread (GUD mode):
- * Waits for `GUD_REQ_SET_BUFFER` to arm a transfer, reads the exact wire bytes
- * in <= 16 KB, 512-byte-aligned chunks, applies locally on desktop Linux, and
- * forwards the framed `"GUD1"` packet over TCP to Android.
+ * Waits for `GUD_REQ_SET_BUFFER` to arm a transfer, reads zero-copy straight
+ * into `xfer_buf` in <= 32 KB, 512-byte-aligned chunks, applies locally on
+ * desktop Linux, and forwards the framed `"GUD1"` packet over TCP to Android.
  *
  * Sizing the final read to `round_up_512(remaining)` avoids a classic
  * FunctionFS hang: Linux `gud.ko` calls `usb_bulk_msg()` without
@@ -602,26 +644,28 @@ typedef struct {
 static void *ep1_gud_reader_thread(void *arg)
 {
     ep1_ctx_t *ctx = (ep1_ctx_t *)arg;
-    uint8_t *xfer_buf = malloc(GUD_MAX_BUFFER_SIZE);
-    uint8_t *chunk = malloc(16384U);
+    (void)setpriority(PRIO_PROCESS, 0, -8);
+
+    /* Extra 512 B headroom allows direct 512-byte-aligned final USB read. */
+    uint8_t *xfer_buf = malloc(GUD_MAX_BUFFER_SIZE + 512U);
 #ifndef __ANDROID__
     uint8_t *lz4_scratch = malloc(GUD_MAX_BUFFER_SIZE);
 #else
     uint8_t *lz4_scratch = NULL;
 #endif
-    if (!xfer_buf || !chunk
+    if (!xfer_buf
 #ifndef __ANDROID__
         || !lz4_scratch
 #endif
     ) {
         fprintf(stderr, "[dl165d] Out of memory allocating GUD buffers\n");
         free(xfer_buf);
-        free(chunk);
         free(lz4_scratch);
         return NULL;
     }
 
-    fprintf(stderr, "[dl165d] GUD EP1 bulk reader thread started.\n");
+    fprintf(stderr, "[dl165d] GUD EP1 bulk reader thread started (chunk=%u bytes).\n",
+            DL165_EP1_CHUNK_SIZE);
     bool logged_first_rx = false;
 
     while (g_running) {
@@ -663,15 +707,34 @@ static void *ep1_gud_reader_thread(void *arg)
         bool aborted = false;
         while (g_running && received < xfer.expected_wire_len) {
             uint32_t rem = xfer.expected_wire_len - received;
-            size_t req_len = (rem >= 16384U) ? 16384U : (((size_t)rem + 511U) & ~511U);
+            size_t req_len = (rem >= DL165_EP1_CHUNK_SIZE)
+                ? DL165_EP1_CHUNK_SIZE
+                : (((size_t)rem + 511U) & ~511U);
             if (req_len == 0U) {
                 req_len = 512U;
             }
-            ssize_t n = read(ctx->ep1_fd, chunk, req_len);
+            if (ctx->ep1_fd < 0) {
+                struct timespec ts = {0, 20 * 1000 * 1000};
+                nanosleep(&ts, NULL);
+                reopen_ep1_fd(ctx);
+                pthread_mutex_lock(ctx->gud_lock);
+                bool still_mine = ctx->gud_xfer->active && (ctx->gud_xfer->seq == xfer.seq);
+                pthread_mutex_unlock(ctx->gud_lock);
+                if (!still_mine) {
+                    aborted = true;
+                    break;
+                }
+                continue;
+            }
+            ssize_t n = read(ctx->ep1_fd, xfer_buf + received, req_len);
             if (n < 0) {
-                if (errno == EINTR || errno == EAGAIN || errno == ESHUTDOWN || errno == ENODEV) {
+                int err = errno;
+                if (err == EINTR || err == EAGAIN || err == ESHUTDOWN || err == ENODEV) {
                     struct timespec ts = {0, 20 * 1000 * 1000};
                     nanosleep(&ts, NULL);
+                    if (err == ESHUTDOWN || err == ENODEV) {
+                        reopen_ep1_fd(ctx);
+                    }
                     pthread_mutex_lock(ctx->gud_lock);
                     bool still_mine = ctx->gud_xfer->active && (ctx->gud_xfer->seq == xfer.seq);
                     pthread_mutex_unlock(ctx->gud_lock);
@@ -681,7 +744,7 @@ static void *ep1_gud_reader_thread(void *arg)
                     }
                     continue;
                 }
-                fprintf(stderr, "[dl165d] GUD EP1 read error: %s\n", strerror(errno));
+                fprintf(stderr, "[dl165d] GUD EP1 read error: %s\n", strerror(err));
                 aborted = true;
                 break;
             }
@@ -692,7 +755,6 @@ static void *ep1_gud_reader_thread(void *arg)
             if (copy_n > rem) {
                 copy_n = rem;
             }
-            memcpy(xfer_buf + received, chunk, copy_n);
             received += (uint32_t)copy_n;
             if (!logged_first_rx) {
                 fprintf(stderr, "[dl165d] First GUD EP1 bulk chunk received (%zd bytes)!\n", n);
@@ -773,7 +835,6 @@ static void *ep1_gud_reader_thread(void *arg)
     }
 
     free(lz4_scratch);
-    free(chunk);
     free(xfer_buf);
     fprintf(stderr, "[dl165d] GUD EP1 bulk reader thread exiting.\n");
     return NULL;
@@ -781,21 +842,23 @@ static void *ep1_gud_reader_thread(void *arg)
 
 /*
  * EP1 Bulk OUT Reader Thread (DL-165 mode):
- * Continuously reads 16 KB chunks sent by Linux `udl` (`udl_submit_urb`)
+ * Continuously reads 32 KB chunks sent by Linux `udl` (`udl_submit_urb`)
  * and decodes them into the shared RGB565 framebuffer (and optionally forwards
  * the raw `0xAF` stream over TCP to our Android receiver app).
  *
- * Why 16 KB instead of 64 KB?
+ * Why 32 KB instead of 64 KB?
  * On MediaTek MT8173 (`musb-mtu3d`), the USB QMU DMA descriptor stores the
  * RX buffer length in a 16-bit field (`0..65535`). Passing 65536 (`0x10000`)
- * overflows to 0 and triggers `[MU3D][Q]RX EP1 Recv Length error`! Using 16 KB
- * (16384 bytes — the same size Android `adbd` uses, and an exact multiple of
- * the 512-byte High-Speed USB bulk packet size) works cleanly on all UDCs.
+ * overflows to 0 and triggers `[MU3D][Q]RX EP1 Recv Length error`! Using 32 KB
+ * (`DL165_EP1_CHUNK_SIZE`, exact multiple of 512 B) cuts syscall overhead in
+ * half while staying well under the 65,535 B hardware limit.
  */
 static void *ep1_reader_thread(void *arg)
 {
     ep1_ctx_t *ctx = (ep1_ctx_t *)arg;
-    const size_t buf_size = 16U * 1024U;
+    (void)setpriority(PRIO_PROCESS, 0, -8);
+
+    const size_t buf_size = DL165_EP1_CHUNK_SIZE;
     uint8_t *buf = malloc(buf_size);
     if (!buf) {
         fprintf(stderr, "[dl165d] Out of memory allocating EP1 buffer\n");
@@ -810,19 +873,29 @@ static void *ep1_reader_thread(void *arg)
     while (g_running) {
         tcp_bridge_poll_accept(ctx->bridge, ctx->fb);
 
+        if (ctx->ep1_fd < 0) {
+            struct timespec ts = {0, 20 * 1000 * 1000};
+            nanosleep(&ts, NULL);
+            reopen_ep1_fd(ctx);
+            continue;
+        }
         ssize_t n = read(ctx->ep1_fd, buf, buf_size);
         if (n < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == ESHUTDOWN || errno == ENODEV) {
+            int err = errno;
+            if (err == EINTR || err == EAGAIN || err == ESHUTDOWN || err == ENODEV) {
                 /*
                  * ESHUTDOWN / ENODEV happen normally when the USB cable is
-                 * unplugged or suspended; keep the reader thread alive so
-                 * replugging the cable resumes streaming automatically.
+                 * unplugged or suspended; reopen `ep1` to clear sticky
+                 * `epfile->error` so replugging resumes cleanly without spam.
                  */
                 struct timespec ts = {0, 20 * 1000 * 1000}; /* 20 ms */
                 nanosleep(&ts, NULL);
+                if (err == ESHUTDOWN || err == ENODEV) {
+                    reopen_ep1_fd(ctx);
+                }
                 continue;
             }
-            fprintf(stderr, "[dl165d] EP1 read error: %s\n", strerror(errno));
+            fprintf(stderr, "[dl165d] EP1 read error: %s\n", strerror(err));
             break;
         }
         if (n == 0) {
@@ -1114,18 +1187,19 @@ int main(int argc, char **argv)
 
     /* 4. Start EP1 reader thread before binding UDC so we never miss early URBs. */
     ep1_ctx_t ep1_ctx = {
-        .ep1_fd      = ep1_fd,
-        .is_gud_mode = is_gud_mode,
-        .proto       = is_gud_mode ? NULL : &proto,
-        .gud_proto   = is_gud_mode ? &gud_proto : NULL,
+        .ep1_fd        = ep1_fd,
+        .ep1_path      = ep1_path,
+        .is_gud_mode   = is_gud_mode,
+        .proto         = is_gud_mode ? NULL : &proto,
+        .gud_proto     = is_gud_mode ? &gud_proto : NULL,
         .gud_lock      = &gud_lock,
         .gud_cond      = &gud_cond,
         .gud_done_cond = &gud_done_cond,
         .gud_xfer      = &gud_xfer,
-        .fb          = &fb,
-        .shm         = shm,
-        .bridge      = &bridge,
-        .verbose     = verbose,
+        .fb            = &fb,
+        .shm           = shm,
+        .bridge        = &bridge,
+        .verbose       = verbose,
     };
     pthread_t ep1_tid;
     void *(*reader_fn)(void *) = is_gud_mode ? ep1_gud_reader_thread : ep1_reader_thread;
@@ -1406,7 +1480,13 @@ int main(int argc, char **argv)
     }
 
     /* Closing ep1_fd wakes the reader thread cleanly (portable to Android bionic). */
-    close(ep1_fd);
+    pthread_mutex_lock(&gud_lock);
+    int cur_ep1_fd = ep1_ctx.ep1_fd;
+    ep1_ctx.ep1_fd = -1;
+    pthread_mutex_unlock(&gud_lock);
+    if (cur_ep1_fd >= 0) {
+        close(cur_ep1_fd);
+    }
     pthread_join(ep1_tid, NULL);
 
     tcp_bridge_close(&bridge);

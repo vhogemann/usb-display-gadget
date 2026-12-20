@@ -488,6 +488,33 @@ int gud_proto_apply_rect(dl165_fb_t *fb,
 
     size_t row_bytes = (size_t)width * 2U;
     size_t expected_bytes = row_bytes * (size_t)height;
+
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    /*
+     * Zero-copy fast path for full-width rectangles on little-endian hosts:
+     * decode LZ4 (or memcpy raw RGB565) straight into `fb->pixels`, skipping
+     * the intermediate scratch buffer copy entirely.
+     */
+    if (x == 0U && width == fb->width) {
+        if (!payload) {
+            return -1;
+        }
+        uint8_t *dst_direct = (uint8_t *)&fb->pixels[(size_t)y * (size_t)fb->width];
+        if (is_lz4) {
+            int dec = lz4_block_decompress(payload, payload_len, dst_direct, expected_bytes);
+            if (dec < 0 || (size_t)dec != expected_bytes) {
+                return -1;
+            }
+        } else {
+            if (payload_len != expected_bytes) {
+                return -1;
+            }
+            memcpy(dst_direct, payload, expected_bytes);
+        }
+        goto mark_dirty;
+    }
+#endif
+
     const uint8_t *src_bytes = NULL;
 
     if (is_lz4) {
@@ -519,19 +546,24 @@ int gud_proto_apply_rect(dl165_fb_t *fb,
 #endif
     }
 
-    uint32_t x2 = x + width;
-    uint32_t y2 = y + height;
-    if (!fb->has_dirty) {
-        fb->has_dirty = true;
-        fb->dirty_x1 = x;
-        fb->dirty_y1 = y;
-        fb->dirty_x2 = x2;
-        fb->dirty_y2 = y2;
-    } else {
-        if (x < fb->dirty_x1) fb->dirty_x1 = x;
-        if (y < fb->dirty_y1) fb->dirty_y1 = y;
-        if (x2 > fb->dirty_x2) fb->dirty_x2 = x2;
-        if (y2 > fb->dirty_y2) fb->dirty_y2 = y2;
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+mark_dirty:
+#endif
+    {
+        uint32_t x2 = x + width;
+        uint32_t y2 = y + height;
+        if (!fb->has_dirty) {
+            fb->has_dirty = true;
+            fb->dirty_x1 = x;
+            fb->dirty_y1 = y;
+            fb->dirty_x2 = x2;
+            fb->dirty_y2 = y2;
+        } else {
+            if (x < fb->dirty_x1) fb->dirty_x1 = x;
+            if (y < fb->dirty_y1) fb->dirty_y1 = y;
+            if (x2 > fb->dirty_x2) fb->dirty_x2 = x2;
+            if (y2 > fb->dirty_y2) fb->dirty_y2 = y2;
+        }
     }
 
     return 0;

@@ -29,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -124,12 +125,14 @@ static void set_status(const char *msg)
 static void present_framebuffer(ANativeWindow *win,
                                 const dl165_fb_t *fb,
                                 uint32_t *cur_win_w,
-                                uint32_t *cur_win_h)
+                                uint32_t *cur_win_h,
+                                bool force_full)
 {
     if (!win || fb->width == 0 || fb->height == 0) {
         return;
     }
 
+    bool geom_changed = false;
     if (fb->width != *cur_win_w || fb->height != *cur_win_h) {
         /* Tell Android our buffer resolution & RGB565 pixel format. */
         int rc = ANativeWindow_setBuffersGeometry(win,
@@ -143,17 +146,41 @@ static void present_framebuffer(ANativeWindow *win,
         }
         *cur_win_w = fb->width;
         *cur_win_h = fb->height;
+        geom_changed = true;
         LOGI("Configured ANativeWindow geometry: %ux%u RGB565", fb->width, fb->height);
     }
 
+    bool use_dirty = !geom_changed && !force_full && !fb->blanked &&
+                     fb->has_dirty && fb->dirty_x2 > fb->dirty_x1 && fb->dirty_y2 > fb->dirty_y1;
+    ARect dirty;
+    if (use_dirty) {
+        dirty.left   = (int32_t)fb->dirty_x1;
+        dirty.top    = (int32_t)fb->dirty_y1;
+        dirty.right  = (int32_t)fb->dirty_x2;
+        dirty.bottom = (int32_t)fb->dirty_y2;
+    }
+
     ANativeWindow_Buffer out;
-    if (ANativeWindow_lock(win, &out, NULL) != 0) {
+    if (ANativeWindow_lock(win, &out, use_dirty ? &dirty : NULL) != 0) {
         return;
     }
 
     uint16_t *dst = (uint16_t *)out.bits;
     const uint32_t copy_w = (fb->width  < (uint32_t)out.width)  ? fb->width  : (uint32_t)out.width;
     const uint32_t copy_h = (fb->height < (uint32_t)out.height) ? fb->height : (uint32_t)out.height;
+
+    uint32_t x0 = 0U, y0 = 0U, x1 = copy_w, y1 = copy_h;
+    if (use_dirty) {
+        /* SurfaceFlinger may expand `dirty` (e.g. buffer age); obey its returned box. */
+        if (dirty.left > 0) x0 = (uint32_t)dirty.left;
+        if (dirty.top  > 0) y0 = (uint32_t)dirty.top;
+        if (dirty.right > 0 && (uint32_t)dirty.right < x1) x1 = (uint32_t)dirty.right;
+        if (dirty.bottom > 0 && (uint32_t)dirty.bottom < y1) y1 = (uint32_t)dirty.bottom;
+        if (x0 >= x1 || y0 >= y1) {
+            x0 = 0U; y0 = 0U; x1 = copy_w; y1 = copy_h;
+        }
+    }
+    const uint32_t rect_w = x1 - x0;
 
     if (fb->blanked) {
         for (uint32_t y = 0; y < copy_h; y++) {
@@ -164,18 +191,18 @@ static void present_framebuffer(ANativeWindow *win,
         const int contrast = g_state.contrast_percent;
         if (contrast == 100) {
             pthread_mutex_unlock(&g_state.lock);
-            for (uint32_t y = 0; y < copy_h; y++) {
-                memcpy(&dst[(size_t)y * (size_t)out.stride],
-                       &fb->pixels[(size_t)y * (size_t)fb->width],
-                       (size_t)copy_w * sizeof(uint16_t));
+            for (uint32_t y = y0; y < y1; y++) {
+                memcpy(&dst[(size_t)y * (size_t)out.stride + x0],
+                       &fb->pixels[(size_t)y * (size_t)fb->width + x0],
+                       (size_t)rect_w * sizeof(uint16_t));
             }
         } else {
             /* Keep g_state.lock held so contrast_lut cannot tear mid-frame. */
             const uint16_t *lut = g_state.contrast_lut;
-            for (uint32_t y = 0; y < copy_h; y++) {
-                uint16_t *dst_row = &dst[(size_t)y * (size_t)out.stride];
-                const uint16_t *src_row = &fb->pixels[(size_t)y * (size_t)fb->width];
-                for (uint32_t x = 0; x < copy_w; x++) {
+            for (uint32_t y = y0; y < y1; y++) {
+                uint16_t *dst_row = &dst[(size_t)y * (size_t)out.stride + x0];
+                const uint16_t *src_row = &fb->pixels[(size_t)y * (size_t)fb->width + x0];
+                for (uint32_t x = 0; x < rect_w; x++) {
                     dst_row[x] = lut[src_row[x]];
                 }
             }
@@ -210,6 +237,8 @@ static int connect_tcp(const char *host, int port)
 
     int one = 1;
     (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    int rcvbuf = 4 * 1024 * 1024;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
 
     /* 500 ms recv timeout so our thread notices shutdown quickly. */
     struct timeval tv = {0, 500000};
@@ -242,7 +271,7 @@ static int recv_exact_poll(int sock, uint8_t *buf, size_t len,
             g_state.redraw_requested = false;
             pthread_mutex_unlock(&g_state.lock);
             if (need_redraw && fb) {
-                present_framebuffer(g_state.window, fb, cur_win_w, cur_win_h);
+                present_framebuffer(g_state.window, fb, cur_win_w, cur_win_h, true);
             }
             continue;
         }
@@ -305,7 +334,7 @@ static int recv_gud_header_coalesced(int sock,
         struct pollfd pfd;
         pfd.fd = sock;
         pfd.events = POLLIN;
-        int timeout_ms = *has_pending_present ? 3 : 50;
+        int timeout_ms = *has_pending_present ? 2 : 50;
         int prc = poll(&pfd, 1, timeout_ms);
         if (prc < 0) {
             if (errno == EINTR) continue;
@@ -318,7 +347,7 @@ static int recv_gud_header_coalesced(int sock,
             pthread_mutex_unlock(&g_state.lock);
 
             if (*has_pending_present || need_redraw) {
-                present_framebuffer(g_state.window, fb, cur_win_w, cur_win_h);
+                present_framebuffer(g_state.window, fb, cur_win_w, cur_win_h, need_redraw);
                 if (*has_pending_present) {
                     dl165_fb_reset_dirty(fb);
                     (*frames_this_sec)++;
@@ -401,7 +430,7 @@ static void run_gud_session(int sock, const uint8_t probe[4],
         if (hdr.type == USBDISP_IPC_MODE) {
             if (hdr.width > 0U && hdr.height > 0U) {
                 dl165_fb_resize(fb, hdr.width, hdr.height);
-                present_framebuffer(g_state.window, fb, cur_win_w, cur_win_h);
+                present_framebuffer(g_state.window, fb, cur_win_w, cur_win_h, true);
                 dl165_fb_reset_dirty(fb);
                 has_pending_present = false;
                 last_present_ms = monotonic_ms();
@@ -413,7 +442,7 @@ static void run_gud_session(int sock, const uint8_t probe[4],
             }
             fb->blanked = blanked;
             if (blanked) {
-                present_framebuffer(g_state.window, fb, cur_win_w, cur_win_h);
+                present_framebuffer(g_state.window, fb, cur_win_w, cur_win_h, true);
                 dl165_fb_reset_dirty(fb);
                 has_pending_present = false;
                 last_present_ms = monotonic_ms();
@@ -436,8 +465,10 @@ static void run_gud_session(int sock, const uint8_t probe[4],
                 fb->blanked = false;
                 has_pending_present = true;
                 uint64_t now = monotonic_ms();
-                if (now - last_present_ms >= 16ULL) {
-                    present_framebuffer(g_state.window, fb, cur_win_w, cur_win_h);
+                bool is_full_frame = (hdr.x == 0U && hdr.y == 0U &&
+                                      hdr.width == fb->width && hdr.height == fb->height);
+                if (is_full_frame || now - last_present_ms >= 16ULL) {
+                    present_framebuffer(g_state.window, fb, cur_win_w, cur_win_h, is_full_frame);
                     dl165_fb_reset_dirty(fb);
                     has_pending_present = false;
                     last_present_ms = now;
@@ -468,7 +499,7 @@ static void run_gud_session(int sock, const uint8_t probe[4],
         g_state.redraw_requested = false;
         pthread_mutex_unlock(&g_state.lock);
         if (need_redraw) {
-            present_framebuffer(g_state.window, fb, cur_win_w, cur_win_h);
+            present_framebuffer(g_state.window, fb, cur_win_w, cur_win_h, true);
             if (has_pending_present) {
                 dl165_fb_reset_dirty(fb);
                 frames_this_sec++;
@@ -487,6 +518,7 @@ static void run_gud_session(int sock, const uint8_t probe[4],
 static void *receiver_thread_main(void *arg)
 {
     (void)arg;
+    (void)setpriority(PRIO_PROCESS, 0, -4); /* THREAD_PRIORITY_DISPLAY */
     LOGI("Receiver thread started (%s:%d)", g_state.host, g_state.port);
 
     const size_t pixel_cap = (size_t)DL165_MAX_WIDTH * (size_t)DL165_MAX_HEIGHT;
@@ -541,7 +573,7 @@ static void *receiver_thread_main(void *arg)
             }
             fb.blanked = true;
             if (g_state.window) {
-                present_framebuffer(g_state.window, &fb, &cur_win_w, &cur_win_h);
+                present_framebuffer(g_state.window, &fb, &cur_win_w, &cur_win_h, true);
             }
             dl165_fb_reset_dirty(&fb);
             if (g_state.running) {
@@ -562,13 +594,13 @@ static void *receiver_thread_main(void *arg)
         /*
          * Tear-free frame coalescing using `poll()`:
          *
-         * DisplayLink streams a frame across multiple 16 KB USB chunks over
+         * DisplayLink streams a frame across multiple 32 KB USB chunks over
          * ~1-4 ms, followed by a quiet gap until the next frame. If we called
          * `present_framebuffer()` on the very first chunk of a frame, Android
          * would display a half-updated image (tearing partway down the screen).
          *
          * Instead:
-         *   - While `fb.has_dirty` is false, wait up to 500 ms for data.
+         *   - While `fb.has_dirty` is false, wait up to 50 ms for data.
          *   - Once dirty pixels start arriving, keep draining chunks as long
          *     as more bytes arrive within 3 ms (coalescing the full frame).
          *   - Present the complete frame as soon as EITHER:
@@ -593,7 +625,7 @@ static void *receiver_thread_main(void *arg)
             if (prc == 0) {
                 /* Quiet gap after a burst (or 50 ms idle): flush pending frame now. */
                 if (fb.has_dirty) {
-                    present_framebuffer(g_state.window, &fb, &cur_win_w, &cur_win_h);
+                    present_framebuffer(g_state.window, &fb, &cur_win_w, &cur_win_h, false);
                     dl165_fb_reset_dirty(&fb);
                     last_present_ms = monotonic_ms();
                     frames_this_sec++;
@@ -620,7 +652,7 @@ static void *receiver_thread_main(void *arg)
                 bool hit_bottom = fb.has_dirty && (fb.dirty_y2 >= fb.height);
                 bool overdue    = fb.has_dirty && (now - last_present_ms >= 33ULL);
                 if (hit_bottom || overdue) {
-                    present_framebuffer(g_state.window, &fb, &cur_win_w, &cur_win_h);
+                    present_framebuffer(g_state.window, &fb, &cur_win_w, &cur_win_h, false);
                     dl165_fb_reset_dirty(&fb);
                     last_present_ms = now;
                     frames_this_sec++;
@@ -634,7 +666,7 @@ static void *receiver_thread_main(void *arg)
             g_state.redraw_requested = false;
             pthread_mutex_unlock(&g_state.lock);
             if (need_redraw && !presented) {
-                present_framebuffer(g_state.window, &fb, &cur_win_w, &cur_win_h);
+                present_framebuffer(g_state.window, &fb, &cur_win_w, &cur_win_h, true);
                 last_present_ms = monotonic_ms();
             }
 
@@ -670,7 +702,7 @@ static void *receiver_thread_main(void *arg)
         }
         fb.blanked = true;
         if (g_state.window) {
-            present_framebuffer(g_state.window, &fb, &cur_win_w, &cur_win_h);
+            present_framebuffer(g_state.window, &fb, &cur_win_w, &cur_win_h, true);
         }
         dl165_fb_reset_dirty(&fb);
 

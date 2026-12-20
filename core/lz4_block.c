@@ -121,13 +121,42 @@ int lz4_block_decompress(const uint8_t *src, size_t src_len,
             }
         }
 
-        /* 6. Copy match bytes (byte-by-byte when overlapping for RLE safety). */
+        /* 6. Copy match bytes (fast paths for common RGB565 RLE offsets). */
         if (match_len > (size_t)(dst_end - dst)) {
             return -1;
         }
         const uint8_t *match_src = dst - (size_t)offset;
         if ((size_t)offset >= match_len) {
             memcpy(dst, match_src, match_len);
+        } else if (offset == 1U) {
+            memset(dst, match_src[0], match_len);
+        } else if (offset == 2U) {
+            /* Repeat 2-byte RGB565 pixel using 64-bit-friendly pattern stores. */
+            const uint8_t pat8[8] = {
+                match_src[0], match_src[1], match_src[0], match_src[1],
+                match_src[0], match_src[1], match_src[0], match_src[1],
+            };
+            size_t i = 0U;
+            while (i + 8U <= match_len) {
+                memcpy(dst + i, pat8, 8U);
+                i += 8U;
+            }
+            for (; i < match_len; i++) {
+                dst[i] = pat8[i & 1U];
+            }
+        } else if (offset == 4U) {
+            const uint8_t pat8[8] = {
+                match_src[0], match_src[1], match_src[2], match_src[3],
+                match_src[0], match_src[1], match_src[2], match_src[3],
+            };
+            size_t i = 0U;
+            while (i + 8U <= match_len) {
+                memcpy(dst + i, pat8, 8U);
+                i += 8U;
+            }
+            for (; i < match_len; i++) {
+                dst[i] = pat8[i & 3U];
+            }
         } else {
             for (size_t i = 0U; i < match_len; i++) {
                 dst[i] = match_src[i];
