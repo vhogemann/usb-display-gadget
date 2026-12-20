@@ -392,7 +392,7 @@ static void test_gud_ep0_out_and_apply_rect(void)
                                    0U, 0U, sbuf, sizeof(sbuf));
     assert(evt == GUD_EVT_BUFFER_ARMED && proto.pending_buf.wire_length == 5U);
 
-    /* SET_BUFFER errors: unknown compression, length mismatch, OOB, >4 MiB. */
+    /* SET_BUFFER errors: unknown compression, length mismatch, OOB, >5 MiB. */
     sbuf[20] = 0x02U;
     assert(gud_proto_handle_ep0_out(&proto, GUD_REQ_TYPE_OUT, GUD_REQ_SET_BUFFER,
                                     0U, 0U, sbuf, sizeof(sbuf)) == GUD_EVT_ERROR);
@@ -405,14 +405,21 @@ static void test_gud_ep0_out_and_apply_rect(void)
     assert(gud_proto_handle_ep0_out(&proto, GUD_REQ_TYPE_OUT, GUD_REQ_SET_BUFFER,
                                     0U, 0U, sbuf, sizeof(sbuf)) == GUD_EVT_ERROR);
 
-    /* >4 MiB rejected. */
+    /* Full 1920x1200 RGB565 (4.4 MiB <= 5 MiB) accepted; >5 MiB rejected. */
+    dl165_fb_resize(&fb, 2048U, 2048U);
     put_le32(&sbuf[0], 0U);
     put_le32(&sbuf[4], 0U);
     put_le32(&sbuf[8], 1920U);
     put_le32(&sbuf[12], 1200U);
-    put_le32(&sbuf[16], 1920U * 1200U * 2U); /* 4.6 MiB > 4 MiB */
+    put_le32(&sbuf[16], 1920U * 1200U * 2U); /* 4,608,000 B <= 5 MiB */
+    assert(gud_proto_handle_ep0_out(&proto, GUD_REQ_TYPE_OUT, GUD_REQ_SET_BUFFER,
+                                    0U, 0U, sbuf, sizeof(sbuf)) == GUD_EVT_BUFFER_ARMED);
+    put_le32(&sbuf[8], 2048U);
+    put_le32(&sbuf[12], 2048U);
+    put_le32(&sbuf[16], 2048U * 2048U * 2U); /* 8 MiB > 5 MiB */
     assert(gud_proto_handle_ep0_out(&proto, GUD_REQ_TYPE_OUT, GUD_REQ_SET_BUFFER,
                                     0U, 0U, sbuf, sizeof(sbuf)) == GUD_EVT_ERROR);
+    dl165_fb_resize(&fb, 1280U, 800U);
 
     /* Apply raw partial rect. */
     dl165_fb_reset_dirty(&fb);

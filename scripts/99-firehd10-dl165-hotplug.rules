@@ -20,3 +20,7 @@
 ACTION=="add", SUBSYSTEM=="drm", KERNEL=="card[0-9]*-VGA-*", \
   ATTRS{idVendor}=="17e9", ATTRS{idProduct}=="02ee", \
   RUN+="/usr/bin/systemd-run --no-block --unit=dl165-hotplug-%k /bin/sh -c 'sleep 1; echo off > /sys/class/drm/%k/status; sleep 11; echo detect > /sys/class/drm/%k/status'"
+
+ACTION=="add", SUBSYSTEM=="drm", KERNEL=="card[0-9]*-USB-*", \
+  ATTRS{idVendor}=="1d50", ATTRS{idProduct}=="614d", \
+  RUN+="/usr/bin/systemd-run --no-block --unit=gud-hotplug-%k /bin/sh -c 'sleep 1; echo off > /sys/class/drm/%k/status; sleep 11; echo detect > /sys/class/drm/%k/status'"

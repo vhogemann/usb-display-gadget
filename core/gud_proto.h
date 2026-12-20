@@ -35,8 +35,8 @@
 /* Compression bitmask. */
 #define GUD_COMPRESSION_LZ4             0x01U
 
-/* Supported framebuffer bounds (covers landscape & portrait up to 2048x2048). */
-#define GUD_MAX_BUFFER_SIZE             (4U * 1024U * 1024U)
+/* Supported framebuffer bounds (5 MiB fits full 1920x1200 RGB565 atomically). */
+#define GUD_MAX_BUFFER_SIZE             (5U * 1024U * 1024U)
 #define GUD_MIN_WIDTH                   320U
 #define GUD_MAX_WIDTH                   DL165_MAX_WIDTH
 #define GUD_MIN_HEIGHT                  200U

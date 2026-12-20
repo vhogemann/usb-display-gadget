@@ -561,6 +561,7 @@ static void tcp_bridge_close(tcp_bridge_t *br)
 /* Active GUD bulk transfer state armed by EP0 `GUD_REQ_SET_BUFFER`. */
 typedef struct {
     bool     active;
+    uint64_t seq;
     uint32_t x;
     uint32_t y;
     uint32_t width;
@@ -579,6 +580,7 @@ typedef struct {
     gud_proto_t      *gud_proto;
     pthread_mutex_t  *gud_lock;
     pthread_cond_t   *gud_cond;
+    pthread_cond_t   *gud_done_cond;
     gud_xfer_state_t *gud_xfer;
     dl165_fb_t       *fb;
     dl165_shm_t      *shm;
@@ -601,18 +603,20 @@ static void *ep1_gud_reader_thread(void *arg)
 {
     ep1_ctx_t *ctx = (ep1_ctx_t *)arg;
     uint8_t *xfer_buf = malloc(GUD_MAX_BUFFER_SIZE);
+    uint8_t *chunk = malloc(16384U);
 #ifndef __ANDROID__
     uint8_t *lz4_scratch = malloc(GUD_MAX_BUFFER_SIZE);
 #else
     uint8_t *lz4_scratch = NULL;
 #endif
-    if (!xfer_buf
+    if (!xfer_buf || !chunk
 #ifndef __ANDROID__
         || !lz4_scratch
 #endif
     ) {
         fprintf(stderr, "[dl165d] Out of memory allocating GUD buffers\n");
         free(xfer_buf);
+        free(chunk);
         free(lz4_scratch);
         return NULL;
     }
@@ -647,7 +651,10 @@ static void *ep1_gud_reader_thread(void *arg)
 
         if (xfer.expected_wire_len == 0U || xfer.expected_wire_len > GUD_MAX_BUFFER_SIZE) {
             pthread_mutex_lock(ctx->gud_lock);
-            ctx->gud_xfer->active = false;
+            if (ctx->gud_xfer->seq == xfer.seq) {
+                ctx->gud_xfer->active = false;
+                pthread_cond_signal(ctx->gud_done_cond);
+            }
             pthread_mutex_unlock(ctx->gud_lock);
             continue;
         }
@@ -660,17 +667,15 @@ static void *ep1_gud_reader_thread(void *arg)
             if (req_len == 0U) {
                 req_len = 512U;
             }
-            /* Avoid overflowing `xfer_buf` when rounding up the last chunk. */
-            uint8_t chunk[16384];
             ssize_t n = read(ctx->ep1_fd, chunk, req_len);
             if (n < 0) {
                 if (errno == EINTR || errno == EAGAIN || errno == ESHUTDOWN || errno == ENODEV) {
                     struct timespec ts = {0, 20 * 1000 * 1000};
                     nanosleep(&ts, NULL);
                     pthread_mutex_lock(ctx->gud_lock);
-                    bool still_active = ctx->gud_xfer->active;
+                    bool still_mine = ctx->gud_xfer->active && (ctx->gud_xfer->seq == xfer.seq);
                     pthread_mutex_unlock(ctx->gud_lock);
-                    if (!still_active) {
+                    if (!still_mine) {
                         aborted = true;
                         break;
                     }
@@ -694,53 +699,81 @@ static void *ep1_gud_reader_thread(void *arg)
                 logged_first_rx = true;
             }
 
-            /* Bail out cleanly if EP0 cancelled or re-armed this transfer. */
+            /*
+             * Short-packet boundary guard: if a High-Speed USB bulk read ends
+             * with a non-512-byte packet before `expected_wire_len`, the host
+             * ended this transfer early. Abort immediately so we never read
+             * into the next transfer and desync the LZ4 stream.
+             */
+            if (received < xfer.expected_wire_len && ((size_t)n % 512U) != 0U) {
+                fprintf(stderr,
+                        "[dl165d] GUD EP1 short transfer: got %u/%u bytes (last chunk=%zd) — aborting rect\n",
+                        received, xfer.expected_wire_len, n);
+                aborted = true;
+                break;
+            }
+
+            /* Bail out cleanly if EP0 cancelled or superseded this transfer. */
             pthread_mutex_lock(ctx->gud_lock);
-            bool still_active = ctx->gud_xfer->active;
-            if (still_active) {
+            bool still_mine = ctx->gud_xfer->active && (ctx->gud_xfer->seq == xfer.seq);
+            if (still_mine) {
                 ctx->gud_xfer->received_len = received;
             }
             pthread_mutex_unlock(ctx->gud_lock);
-            if (!still_active) {
+            if (!still_mine) {
                 aborted = true;
                 break;
             }
         }
 
         if (aborted || !g_running || received < xfer.expected_wire_len) {
+            pthread_mutex_lock(ctx->gud_lock);
+            if (ctx->gud_xfer->seq == xfer.seq) {
+                ctx->gud_xfer->active = false;
+                pthread_cond_signal(ctx->gud_done_cond);
+            }
+            pthread_mutex_unlock(ctx->gud_lock);
             continue;
         }
 
         bool is_lz4 = (xfer.compression == GUD_COMPRESSION_LZ4);
+        bool send_ok = false;
 
         pthread_mutex_lock(ctx->gud_lock);
-        ctx->gud_xfer->active = false;
-        ctx->gud_proto->total_bulk_bytes += (uint64_t)xfer.expected_wire_len;
-        ctx->gud_proto->total_rects++;
-        if (is_lz4) {
-            ctx->gud_proto->total_lz4_rects++;
-        }
+        if (ctx->gud_xfer->seq == xfer.seq) {
+            ctx->gud_xfer->active = false;
+            pthread_cond_signal(ctx->gud_done_cond);
+            ctx->gud_proto->total_bulk_bytes += (uint64_t)xfer.expected_wire_len;
+            ctx->gud_proto->total_rects++;
+            if (is_lz4) {
+                ctx->gud_proto->total_lz4_rects++;
+            }
 #ifndef __ANDROID__
-        if (gud_proto_apply_rect(ctx->fb, xfer.x, xfer.y, xfer.width, xfer.height,
-                                 is_lz4, xfer_buf, xfer.expected_wire_len,
-                                 lz4_scratch, GUD_MAX_BUFFER_SIZE) == 0) {
-            ctx->fb->blanked = false;
-            publish_fb_to_shm(ctx->shm, ctx->fb);
-        } else {
-            fprintf(stderr, "[dl165d] Failed to apply GUD rect (%u,%u %ux%u lz4=%d len=%u)\n",
-                    xfer.x, xfer.y, xfer.width, xfer.height,
-                    is_lz4 ? 1 : 0, xfer.expected_wire_len);
-        }
+            if (gud_proto_apply_rect(ctx->fb, xfer.x, xfer.y, xfer.width, xfer.height,
+                                     is_lz4, xfer_buf, xfer.expected_wire_len,
+                                     lz4_scratch, GUD_MAX_BUFFER_SIZE) == 0) {
+                ctx->fb->blanked = false;
+                publish_fb_to_shm(ctx->shm, ctx->fb);
+            } else {
+                fprintf(stderr, "[dl165d] Failed to apply GUD rect (%u,%u %ux%u lz4=%d len=%u)\n",
+                        xfer.x, xfer.y, xfer.width, xfer.height,
+                        is_lz4 ? 1 : 0, xfer.expected_wire_len);
+            }
 #endif
+            send_ok = true;
+        }
         dl165_fb_t fb_snap = *ctx->fb;
         pthread_mutex_unlock(ctx->gud_lock);
 
-        tcp_bridge_poll_accept(ctx->bridge, &fb_snap);
-        tcp_bridge_send_gud_rect(ctx->bridge, xfer.x, xfer.y, xfer.width, xfer.height,
-                                 is_lz4, xfer_buf, xfer.expected_wire_len);
+        if (send_ok) {
+            tcp_bridge_poll_accept(ctx->bridge, &fb_snap);
+            tcp_bridge_send_gud_rect(ctx->bridge, xfer.x, xfer.y, xfer.width, xfer.height,
+                                     is_lz4, xfer_buf, xfer.expected_wire_len);
+        }
     }
 
     free(lz4_scratch);
+    free(chunk);
     free(xfer_buf);
     fprintf(stderr, "[dl165d] GUD EP1 bulk reader thread exiting.\n");
     return NULL;
@@ -987,6 +1020,7 @@ int main(int argc, char **argv)
     gud_proto_t gud_proto;
     pthread_mutex_t gud_lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t gud_cond = PTHREAD_COND_INITIALIZER;
+    pthread_cond_t gud_done_cond = PTHREAD_COND_INITIALIZER;
     gud_xfer_state_t gud_xfer;
     memset(&gud_xfer, 0, sizeof(gud_xfer));
 
@@ -1084,9 +1118,10 @@ int main(int argc, char **argv)
         .is_gud_mode = is_gud_mode,
         .proto       = is_gud_mode ? NULL : &proto,
         .gud_proto   = is_gud_mode ? &gud_proto : NULL,
-        .gud_lock    = &gud_lock,
-        .gud_cond    = &gud_cond,
-        .gud_xfer    = &gud_xfer,
+        .gud_lock      = &gud_lock,
+        .gud_cond      = &gud_cond,
+        .gud_done_cond = &gud_done_cond,
+        .gud_xfer      = &gud_xfer,
         .fb          = &fb,
         .shm         = shm,
         .bridge      = &bridge,
@@ -1146,7 +1181,9 @@ int main(int argc, char **argv)
             fprintf(stderr, "[dl165d] USB event: %s — clearing screen\n", ev_name);
             if (is_gud_mode) {
                 pthread_mutex_lock(&gud_lock);
+                gud_xfer.seq++;
                 gud_xfer.active = false;
+                pthread_cond_broadcast(&gud_done_cond);
                 if (fb.pixels && fb.width > 0U && fb.height > 0U) {
                     memset(fb.pixels, 0, (size_t)fb.width * (size_t)fb.height * sizeof(uint16_t));
                 }
@@ -1234,6 +1271,26 @@ int main(int argc, char **argv)
                         uint32_t mw = fb.width, mh = fb.height;
                         bool is_blank = fb.blanked;
                         if (evt == GUD_EVT_BUFFER_ARMED) {
+                            /*
+                             * Wait briefly for the previous transfer to finish reading
+                             * from EP1 so back-to-back SET_BUFFER requests never clobber
+                             * `gud_xfer` and trigger a 3-second host timeout (-110).
+                             */
+                            if (gud_xfer.active) {
+                                struct timespec ts;
+                                clock_gettime(CLOCK_REALTIME, &ts);
+                                ts.tv_nsec += 500 * 1000 * 1000;
+                                if (ts.tv_nsec >= 1000000000L) {
+                                    ts.tv_sec += 1;
+                                    ts.tv_nsec -= 1000000000L;
+                                }
+                                while (g_running && gud_xfer.active) {
+                                    if (pthread_cond_timedwait(&gud_done_cond, &gud_lock, &ts) == ETIMEDOUT) {
+                                        break;
+                                    }
+                                }
+                            }
+                            gud_xfer.seq++;
                             gud_xfer.x = gud_proto.pending_buf.x;
                             gud_xfer.y = gud_proto.pending_buf.y;
                             gud_xfer.width = gud_proto.pending_buf.width;
@@ -1335,7 +1392,10 @@ int main(int argc, char **argv)
     /* Clean shutdown: unbind UDC first so host sees a clean unplug and EP1 read returns. */
     g_running = 0;
     pthread_mutex_lock(&gud_lock);
+    gud_xfer.seq++;
+    gud_xfer.active = false;
     pthread_cond_broadcast(&gud_cond);
+    pthread_cond_broadcast(&gud_done_cond);
     pthread_mutex_unlock(&gud_lock);
 
     if (udc_file) {

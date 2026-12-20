@@ -9,7 +9,7 @@
  *     [4]      u8   version          (1)
  *     [5..8]   le32 flags            (GUD_DISPLAY_FLAG_STATUS_ON_SET)
  *     [9]      u8   compression      (GUD_COMPRESSION_LZ4)
- *     [10..13] le32 max_buffer_size  (4 MiB)
+ *     [10..13] le32 max_buffer_size  (5 MiB)
  *     [14..17] le32 min_width        (320)
  *     [18..21] le32 max_width        (2048)
  *     [22..25] le32 min_height       (200)

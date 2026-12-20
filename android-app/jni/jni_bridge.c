@@ -261,10 +261,94 @@ static int recv_exact_poll(int sock, uint8_t *buf, size_t len,
     return (got == len) ? 0 : -1;
 }
 
+static void update_gud_stats(uint64_t *last_stat_ms,
+                             uint32_t *frames_this_sec,
+                             uint64_t *bytes_this_sec,
+                             const dl165_fb_t *fb)
+{
+    uint64_t now = monotonic_ms();
+    if (now - *last_stat_ms < 1000ULL) {
+        return;
+    }
+    double mbps = (double)(*bytes_this_sec) / (1024.0 * 1024.0);
+    char msg[160];
+    if (fb->blanked) {
+        snprintf(msg, sizeof(msg), "Display off / standby — waiting for host...");
+    } else {
+        snprintf(msg, sizeof(msg), "GUD LIVE • %ux%u • %u fps • %.2f MiB/s",
+                 fb->width, fb->height, *frames_this_sec, mbps);
+    }
+    set_status(msg);
+    *frames_this_sec = 0U;
+    *bytes_this_sec = 0U;
+    *last_stat_ms = now;
+}
+
+/*
+ * Wait for the next GUD1 header while coalescing rapid damage-rect bursts
+ * (3 ms quiet gap -> single VSync present) and keeping idle HUD stats live.
+ * Returns 0 once `hdr_wire[0..27]` is filled, -1 on EOF/error/shutdown.
+ */
+static int recv_gud_header_coalesced(int sock,
+                                     uint8_t hdr_wire[USBDISP_IPC_HEADER_SIZE],
+                                     dl165_fb_t *fb,
+                                     uint32_t *cur_win_w,
+                                     uint32_t *cur_win_h,
+                                     bool *has_pending_present,
+                                     uint64_t *last_present_ms,
+                                     uint64_t *last_stat_ms,
+                                     uint32_t *frames_this_sec,
+                                     uint64_t *bytes_this_sec)
+{
+    size_t got = 0U;
+    while (got < USBDISP_IPC_HEADER_SIZE && g_state.running) {
+        struct pollfd pfd;
+        pfd.fd = sock;
+        pfd.events = POLLIN;
+        int timeout_ms = *has_pending_present ? 3 : 50;
+        int prc = poll(&pfd, 1, timeout_ms);
+        if (prc < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (prc == 0) {
+            pthread_mutex_lock(&g_state.lock);
+            bool need_redraw = g_state.redraw_requested;
+            g_state.redraw_requested = false;
+            pthread_mutex_unlock(&g_state.lock);
+
+            if (*has_pending_present || need_redraw) {
+                present_framebuffer(g_state.window, fb, cur_win_w, cur_win_h);
+                if (*has_pending_present) {
+                    dl165_fb_reset_dirty(fb);
+                    (*frames_this_sec)++;
+                    *has_pending_present = false;
+                }
+                *last_present_ms = monotonic_ms();
+            }
+            update_gud_stats(last_stat_ms, frames_this_sec, bytes_this_sec, fb);
+            continue;
+        }
+        ssize_t n = recv(sock, hdr_wire + got, USBDISP_IPC_HEADER_SIZE - got, 0);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) {
+            return -1;
+        }
+        got += (size_t)n;
+    }
+    return (got == USBDISP_IPC_HEADER_SIZE) ? 0 : -1;
+}
+
 /*
  * Framed GUD receiver session (`"GUD1"` 28-byte LE header + payload).
- * Each `USBDISP_IPC_RECT` packet holds one atomic dirty rectangle (raw or LZ4),
- * so we present immediately after applying it for tear-free updates.
+ * Rapid bursts of small damage rectangles (common under GNOME/Mutter) are
+ * coalesced across a 3 ms quiet gap (capped at ~60 fps) to avoid stalling
+ * each tiny strip on a VSync swap and back-pressuring the USB endpoint.
  */
 static void run_gud_session(int sock, const uint8_t probe[4],
                             dl165_fb_t *fb, uint32_t *cur_win_w, uint32_t *cur_win_h)
@@ -282,9 +366,11 @@ static void run_gud_session(int sock, const uint8_t probe[4],
     LOGI("Detected GUD1 framed stream");
     set_status("GUD connected — waiting for first frame...");
 
-    uint64_t last_stat_ms = monotonic_ms();
+    uint64_t last_present_ms = monotonic_ms();
+    uint64_t last_stat_ms = last_present_ms;
     uint32_t frames_this_sec = 0U;
     uint64_t bytes_this_sec = 0U;
+    bool has_pending_present = false;
     bool have_first_hdr = true;
 
     while (g_state.running) {
@@ -297,8 +383,10 @@ static void run_gud_session(int sock, const uint8_t probe[4],
             }
             have_first_hdr = false;
         } else {
-            if (recv_exact_poll(sock, hdr_wire, USBDISP_IPC_HEADER_SIZE,
-                                fb, cur_win_w, cur_win_h) != 0) {
+            if (recv_gud_header_coalesced(sock, hdr_wire, fb, cur_win_w, cur_win_h,
+                                          &has_pending_present, &last_present_ms,
+                                          &last_stat_ms, &frames_this_sec,
+                                          &bytes_this_sec) != 0) {
                 break;
             }
         }
@@ -315,6 +403,8 @@ static void run_gud_session(int sock, const uint8_t probe[4],
                 dl165_fb_resize(fb, hdr.width, hdr.height);
                 present_framebuffer(g_state.window, fb, cur_win_w, cur_win_h);
                 dl165_fb_reset_dirty(fb);
+                has_pending_present = false;
+                last_present_ms = monotonic_ms();
             }
         } else if (hdr.type == USBDISP_IPC_BLANK) {
             bool blanked = (hdr.flags & USBDISP_IPC_FLAG_BLANKED) != 0U;
@@ -325,6 +415,8 @@ static void run_gud_session(int sock, const uint8_t probe[4],
             if (blanked) {
                 present_framebuffer(g_state.window, fb, cur_win_w, cur_win_h);
                 dl165_fb_reset_dirty(fb);
+                has_pending_present = false;
+                last_present_ms = monotonic_ms();
             }
         } else if (hdr.type == USBDISP_IPC_RECT) {
             if (hdr.payload_len > GUD_MAX_BUFFER_SIZE) {
@@ -342,13 +434,25 @@ static void run_gud_session(int sock, const uint8_t probe[4],
                                      is_lz4, payload_buf, hdr.payload_len,
                                      lz4_scratch, GUD_MAX_BUFFER_SIZE) == 0) {
                 fb->blanked = false;
-                present_framebuffer(g_state.window, fb, cur_win_w, cur_win_h);
-                dl165_fb_reset_dirty(fb);
-                frames_this_sec++;
+                has_pending_present = true;
+                uint64_t now = monotonic_ms();
+                if (now - last_present_ms >= 16ULL) {
+                    present_framebuffer(g_state.window, fb, cur_win_w, cur_win_h);
+                    dl165_fb_reset_dirty(fb);
+                    has_pending_present = false;
+                    last_present_ms = now;
+                    frames_this_sec++;
+                }
             } else {
-                LOGE("Failed to apply GUD rect (%u,%u %ux%u lz4=%d len=%u)",
+                uint8_t h[8] = {0};
+                size_t hn = (hdr.payload_len < 8U) ? hdr.payload_len : 8U;
+                if (hn > 0U) {
+                    memcpy(h, payload_buf, hn);
+                }
+                LOGE("Failed to apply GUD rect (%u,%u %ux%u lz4=%d len=%u head=%02x%02x%02x%02x%02x%02x%02x%02x)",
                      hdr.x, hdr.y, hdr.width, hdr.height,
-                     is_lz4 ? 1 : 0, hdr.payload_len);
+                     is_lz4 ? 1 : 0, hdr.payload_len,
+                     h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
             }
         } else if (hdr.payload_len > 0U) {
             /* Drain unknown packet payload cleanly if small enough. */
@@ -365,23 +469,15 @@ static void run_gud_session(int sock, const uint8_t probe[4],
         pthread_mutex_unlock(&g_state.lock);
         if (need_redraw) {
             present_framebuffer(g_state.window, fb, cur_win_w, cur_win_h);
+            if (has_pending_present) {
+                dl165_fb_reset_dirty(fb);
+                frames_this_sec++;
+                has_pending_present = false;
+            }
+            last_present_ms = monotonic_ms();
         }
 
-        uint64_t now = monotonic_ms();
-        if (now - last_stat_ms >= 1000ULL) {
-            double mbps = (double)bytes_this_sec / (1024.0 * 1024.0);
-            char msg[160];
-            if (fb->blanked) {
-                snprintf(msg, sizeof(msg), "Display off / standby — waiting for host...");
-            } else {
-                snprintf(msg, sizeof(msg), "GUD LIVE • %ux%u • %u fps • %.2f MiB/s",
-                         fb->width, fb->height, frames_this_sec, mbps);
-            }
-            set_status(msg);
-            frames_this_sec = 0U;
-            bytes_this_sec = 0U;
-            last_stat_ms = now;
-        }
+        update_gud_stats(&last_stat_ms, &frames_this_sec, &bytes_this_sec, fb);
     }
 
     free(lz4_scratch);
