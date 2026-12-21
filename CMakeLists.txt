@@ -14,6 +14,9 @@ add_compile_options(-Wall -Wextra -Wpedantic)
 add_library(dl165_core STATIC
     core/edid.c
     core/framebuffer.c
+    core/dl165_vram.c
+    core/dl165_ep0.c
+    core/dl165_huffman.c
     core/dl165_proto.c
     core/lz4_block.c
     core/gud_proto.c
@@ -36,7 +39,15 @@ add_test(NAME gud_proto_tests COMMAND test_gud_proto)
 # 3. FunctionFS USB Gadget Daemon (`dl165d`)
 # ---------------------------------------------------------------------------
 find_package(Threads REQUIRED)
-add_executable(dl165d daemon/dl165d.c)
+add_executable(dl165d
+    daemon/dl165d.c
+    daemon/shm_fb.c
+    daemon/tcp_bridge.c
+    daemon/ffs_usb.c
+    daemon/backend_dl165.c
+    daemon/backend_gud.c
+)
+target_include_directories(dl165d PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/daemon)
 target_link_libraries(dl165d PRIVATE dl165_core Threads::Threads rt)
 
 # ---------------------------------------------------------------------------

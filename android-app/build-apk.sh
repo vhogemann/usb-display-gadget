@@ -38,7 +38,7 @@ echo "==> Compiling Java sources..."
 javac --release 8 -encoding UTF-8 \
   -classpath "${PLATFORM_JAR}" \
   -d "${OUT_DIR}/classes" \
-  "${APP_DIR}/src/com/firehd10/dl165/MainActivity.java"
+  "${APP_DIR}"/src/com/firehd10/dl165/*.java
 
 # 3. Convert .class bytecode to Android DEX
 echo "==> Converting classes to DEX..."

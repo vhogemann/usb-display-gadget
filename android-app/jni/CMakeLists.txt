@@ -12,8 +12,15 @@ set(CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../core")
 
 add_library(dl165_android SHARED
     jni_bridge.c
+    surface_renderer.c
+    stream_common.c
+    stream_gud.c
+    stream_dl165.c
     ${CORE_DIR}/edid.c
     ${CORE_DIR}/framebuffer.c
+    ${CORE_DIR}/dl165_vram.c
+    ${CORE_DIR}/dl165_ep0.c
+    ${CORE_DIR}/dl165_huffman.c
     ${CORE_DIR}/dl165_proto.c
     ${CORE_DIR}/lz4_block.c
     ${CORE_DIR}/gud_proto.c
