@@ -22,7 +22,7 @@ Turn the **Amazon Fire HD 10 (2017 / `suez`)** into a **true plug-and-play USB 2
 - **Target Host OSes (zero host configuration):**
   - **Linux (Fedora, Ubuntu, Arch, etc.):** Plug-and-play via mainline kernel driver `drivers/gpu/drm/udl/` (already built into Fedora 45 as `udl.ko.xz`).
   - **Windows 11 (Phase 3):** Native driver via Windows Update (DisplayLink legacy DL-1x5 core driver).
-  - *(Note: Modern macOS Sonoma/Sequoia+ dropped DL-1x5 support; macOS continues using the already-working AirPlay receiver.)*
+  - **macOS 13+ (Phase 7):** Open-source, zero-dependency userspace DisplayLink DL-1x5 host app ([`macos-dl165-host/`](macos-dl165-host/README.md), `DL165Display.app`) using `IOKit` + `CGVirtualDisplay` + `ScreenCaptureKit`.
 - **Design Principle:** Build and validate everything in **emulation first** (Fedora kernel `dummy_hcd` USB loopback + Android 11 AVD emulator) before compiling a custom kernel or touching real `suez` hardware.
 
 ---
@@ -343,3 +343,25 @@ All new C code stays plain, idiomatic, heavily commented C11 (`-Wall -Wextra -Wp
 4. Build and pass `ctest` (`dl165_proto_tests` + `gud_proto_tests`) and zero-warning ARM64 daemon + dual-ABI APK builds.
 5. Deploy to Fire HD 10 (`suez`) and verify live plug-and-play against Fedora's mainline `gud.ko` (checking `dmesg` for any `-EPIPE`/`-EIO`/`-EINVAL`).
 6. Commit & push, then flip GitHub repository visibility to public once live GUD testing is confirmed.
+
+---
+
+## 10. Completed Milestone — Phase 7: macOS Userspace DisplayLink DL-1x5 Host App (`macos-dl165-host/`)
+**Status: COMPLETE & VERIFIED ON REAL FIRE HD 10 (`suez`) + macOS 27.2 (`arm64`)!**
+
+**Goal:** Build a self-contained, zero-dependency, userspace DisplayLink DL-1x5 (`DL-120`/`125`/`160`/`165`/`195`) host driver/menu-bar app for modern macOS so both legacy USB 2.0 DisplayLink adapters and the Fire HD 10 (`17e9:02ee`) work cleanly with SIP enabled and no kexts/Homebrew/`libusb`.
+
+### Architecture & Key Deliverables
+- **Pure ISO C11 wire layer (`dl165_wire.{h,c}` + `test_dl165_wire.c`):** EDID DTD #1 + monitor name parsing, CVT-RB fallback, exact Linux `udl` LFSR16 timing registers (taps `15,4,2,1`), dummy 1-pixel `WRITECOPY16`, blank/unblank, and stateful BGRA8888 → RGB565 diffing (6-px gap coalescing) into `0xAF 0x6B` (`WRITERLX16`) chunks `<= 32 KiB`. Verified pixel-exact against `core/dl165_proto.c`.
+- **Native IOKit USB layer (`usb_iokit.{h,c}`):**
+  - Matches all `IOUSBDevice` entries and filters VID/PID in `handle_attach()` (placing `idVendor`/`idProduct` at the top level of `IOServiceMatching("IOUSBDevice")` matched 0 devices on macOS 27.2).
+  - Handles `kIOReturnExclusiveAccess` from `AppleUSBHostCompositeDevice` by continuing to `USBInterfaceOpen()` on interface `0xFF` and falling back to `ControlRequestTO(intf, 0, &req)` for EP0 transfers (`0x5F` vendor desc, `0x40 0x12` null-key channel select, `0xC0 0x02` byte-by-byte EDID read).
+- **Virtual display & capture (`virtual_display_bridge.{h,m}` + `ScreenCapture.swift`):** Runtime `NSClassFromString()` wrapper around private `CGVirtualDisplay*` classes at 1:1 native resolution (`hiDPI = 0`), paired with `ScreenCaptureKit` (`kCVPixelFormatType_32BGRA`, cursor enabled, `dirtyRects` extraction with accumulation across dropped frames).
+- **Menu-bar app & packaging (`DisplaySession.swift`, `AppDelegate.swift`, `MenuBarIcon.swift`, `main.swift`, `Info.plist`, `AppIcon.icns`, `build.sh`):**
+  - Requests Screen Recording permission immediately on launch via `CGPreflightScreenCaptureAccess()` / `CGRequestScreenCaptureAccess()`.
+  - Monochromatic 22×18 template menu-bar icon (display + horizontal USB trident) and retro skeuomorphic beige CRT + BSOD-blue USB `AppIcon.icns`.
+  - Built with plain `clang` + `swiftc` using a local `build/module-cache`, ad-hoc signed with `codesign --force --deep --sign -`, linking only standard macOS system frameworks.
+  - Documented in [`macos-dl165-host/README.md`](macos-dl165-host/README.md).
+
+### Live Verification
+- Verified on real Fire HD 10 (`suez`, `17e9:02ee`) on macOS 27.2 (`arm64`): USB hotplug detection, EP0 handshake, `1280×800` EDID read, modeset, `CGVirtualDisplay` creation, and live screen streaming working end-to-end.

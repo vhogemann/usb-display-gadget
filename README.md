@@ -3,7 +3,7 @@
 Turn a rooted Android tablet — originally built and verified on the **Amazon Fire HD 10 (2017 / `suez`)** running LineageOS 18.1 — into a plug-and-play **USB 2.0 external monitor** with **zero host-side software** using Linux USB **FunctionFS** and a lightweight Android NDK RGB565 renderer.
 
 Supports **two native USB display protocols** from a single daemon and Android app:
-- **DisplayLink DL-165 (`17e9:02ee`)** — Linux (`udl.ko`) and **Windows 11** (official DisplayLink `11.5.6380.0` driver).
+- **DisplayLink DL-165 (`17e9:02ee`)** — Linux (`udl.ko`), **Windows 11** (official DisplayLink `11.5.6380.0` driver), and **macOS 13+** (open-source userspace [DL165Display.app](macos-dl165-host/README.md)).
 - **Generic USB Display / GUD (`1d50:614d`)** — Mainline Linux `5.13+` (`drm_gud`) with raw **LZ4 block compression**.
 
 ## GUD vs. DisplayLink DL-165
@@ -11,7 +11,7 @@ Supports **two native USB display protocols** from a single daemon and Android a
 | Feature | DisplayLink DL-165 (`udl`) | Generic USB Display (`gud`) |
 | --- | --- | --- |
 | **USB VID:PID** | `17e9:02ee` (test: `1d6b:0165`) | `1d50:614d` (test: `1d6b:0166`) |
-| **Host OS Support** | Linux (`udl.ko`), Windows 11 (DisplayLink `11.5+`) | Linux `5.13+` (`drm_gud`) |
+| **Host OS Support** | Linux (`udl.ko`), Windows 11 (DisplayLink `11.5+`), macOS 13+ ([`macos-dl165-host/`](macos-dl165-host/README.md)) | Linux `5.13+` (`drm_gud`) |
 | **Android Kernel Patch** | Required on legacy `android_usb` kernels (`3.18`/`4.4`) for `USB_RECIP_DEVICE`; none needed on `4.14+` ConfigFS with `FUNCTIONFS_ALL_CTRL_RECIP` | **Zero kernel patches** on modern `4.14+` ConfigFS (`USB_RECIP_INTERFACE` only) |
 | **Bulk OUT Endpoint** | Hardcoded **`EP 1 OUT`** by `udl.ko` | Dynamically discovered by `drm_gud` (works alongside ADB & on `dummy_hcd`) |
 | **Wire Compression** | RLE / RLX16 (`0xAF 0x6B`) + Huffman (`0xAF 0xE0`/`0x78`) | Raw **LZ4 block** (`LZ4_compress_default`, self-contained decoder) |
@@ -21,9 +21,10 @@ Supports **two native USB display protocols** from a single daemon and Android a
 ## Architecture
 
 ```text
-  Host PC (zero host software)
-    ├── Linux udl.ko / Windows DisplayLink 11.5   (DL-165, 17e9:02ee)
-    └── Linux 5.13+ drm_gud                       (GUD,    1d50:614d)
+  Host PC
+    ├── Linux udl.ko / Windows DisplayLink 11.5   (DL-165, 17e9:02ee, zero host software)
+    ├── macOS 13+ DL165Display.app                (DL-165, 17e9:02ee, userspace IOKit)
+    └── Linux 5.13+ drm_gud                       (GUD,    1d50:614d, zero host software)
                          │
                     USB 2.0 Bulk + EP0
                          │
@@ -48,6 +49,8 @@ Supports **two native USB display protocols** from a single daemon and Android a
 
 ## Project Documentation
 - [PLAN.md](PLAN.md) — Full phased implementation plan, progress log, protocol breakdown, and architecture notes.
+- [macos-dl165-host/README.md](macos-dl165-host/README.md) — Open-source zero-dependency macOS DisplayLink DL-1x5 host app (`DL165Display.app`).
+- [REFACTORING_REPORT.md](REFACTORING_REPORT.md) — Summary of the modularization refactor across `core/`, `daemon/`, JNI, and Android UI.
 - [Dockerfile](Dockerfile) — Portable multi-stage OCI build/test environment (`core-dev`, `android-dev`, `kernel-dev`) compatible with **Podman** and **Docker**.
 - [kernel-suez/0001-usb-gadget-dl165-ep0-forwarding.patch](kernel-suez/0001-usb-gadget-dl165-ep0-forwarding.patch) — Minimal 3-file patch for legacy `suez` `3.18.140+` kernels.
 
@@ -67,6 +70,9 @@ Supports **two native USB display protocols** from a single daemon and Android a
   - Fixed two real-hardware `suez` `3.18.140` bugs in [kernel-suez/0001-usb-gadget-dl165-ep0-forwarding.patch](kernel-suez/0001-usb-gadget-dl165-ep0-forwarding.patch): (1) `f_fs.c` `ffs_ep0_complete()` now sets `ffs->ep0req_status = req->status ? req->status : req->actual;` (fixing `read(ep0)` returning `0` on EP0 OUT payloads), and (2) `musb_gadget_ep0.c` `ep0_txstate()` allows 0-byte EP0 IN ZLPs (plus a 10-byte dummy property fallback in `core/gud_proto.c` for unpatched MTK kernels).
   - Live-verified on real Fire HD 10 (`suez`) with Linux 7.0 `gud.ko` and LZ4 compression (`1280×800` → `8,042`-byte first frame, zero `-EPROTO` / `-110` errors).
   - Split `Dockerfile` to add a lightweight `android-build` stage (JDK 17, API 30 SDK, Build-Tools, NDK — no emulator download).
+- **Phase 7 (macOS Userspace DisplayLink DL-1x5 Host App):** **DONE & VERIFIED ON REAL FIRE HD 10 (`suez`) + macOS 27.2 (`arm64`)!**
+  - Added zero-dependency [`macos-dl165-host/`](macos-dl165-host/README.md) (`DL165Display.app`): hybrid ISO C11 (`dl165_wire.{h,c}` + `usb_iokit.{h,c}`), Objective-C ARC (`virtual_display_bridge.{h,m}`), and Swift (`ScreenCaptureKit` + menu-bar UI).
+  - Works with both physical DisplayLink DL-120/125/160/165/195 adapters and the Fire HD 10 in DL-165 (`17e9:02ee`) mode, with automatic hotplug/rotation handling, monochromatic template menu-bar icon, and retro skeuomorphic beige CRT `AppIcon.icns`.
 
 ## Quickstart Commands
 
@@ -141,7 +147,16 @@ Outputs in `dist/`:
 - `usb-display-gadget-v1.0.0.apk` — Tri-ABI signed Android app (`x86_64`, `arm64-v8a`, `armeabi-v7a`).
 - `SHA256SUMS.txt` — Checksums for both release artifacts.
 
-### 6. Local Windows 11 KVM Debug VM (Optional)
+### 6. macOS Host (`DL165Display.app`)
+```bash
+./macos-dl165-host/build.sh
+open macos-dl165-host/build/DL165Display.app
+# Or run with verbose Terminal logs:
+./macos-dl165-host/build/DL165Display.app/Contents/MacOS/DL165Display --verbose
+```
+See [macos-dl165-host/README.md](macos-dl165-host/README.md) for CLI flags, permissions, and troubleshooting.
+
+### 7. Local Windows 11 KVM Debug VM (Optional)
 ```bash
 ./scripts/win11-vm.sh start          # initial Windows 11 install (http://localhost:8006)
 ./scripts/win11-vm.sh stop
