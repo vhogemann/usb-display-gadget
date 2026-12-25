@@ -37,6 +37,7 @@ final class DisplaySession {
     private let usbQueue = DispatchQueue(label: "com.usbdisplay.dl165host.usb", qos: .userInteractive)
     private let frameLock = NSLock()
     private var pendingBuffer: CVPixelBuffer?
+    private var lastSentBuffer: CVPixelBuffer?
     private var pendingRects: [dl165_rect_t] = []
     private var pendingFullScan = false
     private var workerScheduled = false
@@ -167,8 +168,16 @@ final class DisplaySession {
 
     func forceRedraw() {
         usbQueue.async { [weak self] in
-            guard let self = self, self.encoderReady else { return }
+            guard let self = self, let dev = self.usbDev, self.encoderReady else { return }
+            var modesetBuf = [UInt8](repeating: 0, count: Int(DL165_WIRE_MAX_MODESET_BYTES))
+            let modesetLen = dl165_wire_build_modeset(&self.mode, &modesetBuf, modesetBuf.count)
+            if modesetLen > 0 {
+                _ = dl165_usb_bulk_write(dev, modesetBuf, modesetLen, 1000)
+            }
             dl165_encoder_invalidate(&self.encoder)
+            if let buf = self.lastSentBuffer {
+                self.encodeAndSend(buffer: buf, fullScan: true, rects: [])
+            }
         }
     }
 
@@ -190,6 +199,7 @@ final class DisplaySession {
         capture = nil
 
         usbQueue.sync {
+            self.lastSentBuffer = nil
             if sendBlank, let dev = self.usbDev {
                 var blankBuf = [UInt8](repeating: 0, count: Int(DL165_WIRE_MAX_BLANK_BYTES))
                 let blankLen = dl165_wire_build_blank(true, &blankBuf, blankBuf.count)
@@ -299,6 +309,7 @@ final class DisplaySession {
         }
 
         consecutiveWriteErrors = 0
+        lastSentBuffer = buffer
         if bytesSent > 0 {
             statsLock.lock()
             framesThisSec += 1

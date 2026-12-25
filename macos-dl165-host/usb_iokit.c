@@ -378,6 +378,13 @@ int dl165_usb_open(uint64_t entry_id, dl165_usb_device_t **out_dev)
         return -1;
     }
 
+    /* Reset host xHCI ring & gadget EP1 DATA0 toggle on open/wake (non-fatal). */
+    kr = (*intf)->ClearPipeStallBothEnds(intf, bulk_out_pipe);
+    if (kr != kIOReturnSuccess) {
+        fprintf(stderr, "[usb] ClearPipeStallBothEnds(pipe %u) returned 0x%08x (continuing)\n",
+                (unsigned)bulk_out_pipe, (unsigned)kr);
+    }
+
     dl165_usb_device_t *handle = (dl165_usb_device_t *)calloc(1U, sizeof(*handle));
     if (!handle) {
         (*intf)->USBInterfaceClose(intf);
@@ -551,6 +558,11 @@ int dl165_usb_bulk_write(dl165_usb_device_t *dev,
             timeout_ms,
             timeout_ms);
         if (kr != kIOReturnSuccess) {
+            fprintf(stderr, "[usb] WritePipeTO(pipe %u, %zu B) failed: 0x%08x\n",
+                    (unsigned)dev->bulk_out_pipe, chunk, (unsigned)kr);
+            if (kr == kIOUSBPipeStalled) {
+                (void)(*dev->intf)->ClearPipeStallBothEnds(dev->intf, dev->bulk_out_pipe);
+            }
             return -1;
         }
         offset += chunk;
