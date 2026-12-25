@@ -64,10 +64,20 @@ swiftc -swift-version 5 -O \
     -framework Cocoa \
     -o "${APP_MACOS}/DL165Display"
 
-echo "==> Assembling & ad-hoc signing DL165Display.app"
+echo "==> Assembling & signing DL165Display.app"
 cp "${SCRIPT_DIR}/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
 cp "${SCRIPT_DIR}/AppIcon.icns" "${APP_RESOURCES}/AppIcon.icns"
-codesign --force --deep --sign - "${APP_BUNDLE}"
+
+# Use an explicit signing identity if provided, else "DL165Display Dev" if present, else ad-hoc ("-").
+SIGN_ID="${DL165_CODESIGN_IDENTITY:-}"
+if [ -z "${SIGN_ID}" ]; then
+    if security find-identity -v -p codesigning 2>/dev/null | grep -q '"DL165Display Dev"'; then
+        SIGN_ID="DL165Display Dev"
+    else
+        SIGN_ID="-"
+    fi
+fi
+codesign --force --deep --sign "${SIGN_ID}" "${APP_BUNDLE}"
 touch "${APP_BUNDLE}"
 
 echo "==> Built: ${APP_BUNDLE}"

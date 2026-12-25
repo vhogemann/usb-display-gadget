@@ -98,7 +98,7 @@ Example targeting the Fire HD 10 **Test** mode (`1d6b:0165`) with verbose logs:
 
 ## Troubleshooting
 - **`0 fps • 0.00 MiB/s` while connected:** Normal on a static desktop — `ScreenCaptureKit` only emits frames when pixels change. Move the cursor or drag a window onto the secondary display to see live updates.
-- **No Screen Recording prompt after rebuilding:** Ad-hoc signatures change when rebuilt; toggle `DL165Display` (or your Terminal app when launched via `--verbose`) off and back on in **System Settings → Privacy & Security → Screen Recording**, then relaunch.
+- **Repeated Screen Recording prompt after rebuilding:** Ad-hoc signatures bind TCC permission to the exact binary CDHash, so replacing an ad-hoc build invalidates the old grant. Run `tccutil reset ScreenCapture com.usbdisplay.dl165host` (or remove & re-add `DL165Display` in **System Settings → Privacy & Security → Screen Recording**) and relaunch. To preserve permissions across rebuilds, create a local self-signed codesigning certificate named `DL165Display Dev` in Keychain (picked up automatically by `build.sh`) or pass `DL165_CODESIGN_IDENTITY="<cert name>" ./macos-dl165-host/build.sh`.
 - **Composite USB devices:** On modern macOS, `AppleUSBHostCompositeDevice` may hold exclusive device access (`kIOReturnExclusiveAccess`); `usb_iokit.c` automatically falls back to interface-only access and `ControlRequestTO` for EP0 transfers.
 - **Device discovery:** `usb_iokit.c` matches all `IOUSBDevice` entries and filters VID/PID in userspace because top-level `idVendor`/`idProduct` keys in `IOServiceMatching("IOUSBDevice")` can return zero matches on modern macOS.
 

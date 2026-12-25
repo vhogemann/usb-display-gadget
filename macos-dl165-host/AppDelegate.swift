@@ -1,5 +1,6 @@
 import Cocoa
 import Foundation
+import ScreenCaptureKit
 
 struct AppConfig {
     var vidFilter: UInt16 = 0x17E9
@@ -32,9 +33,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             setupStatusBar()
         }
 
-        if !CGPreflightScreenCaptureAccess() {
-            fputs("[dl165] Requesting Screen Recording permission...\n", stderr)
-            _ = CGRequestScreenCaptureAccess()
+        /*
+         * Probe Screen Recording authorization via ScreenCaptureKit itself
+         * instead of CGPreflightScreenCaptureAccess() / CGRequestScreenCaptureAccess(),
+         * which can falsely trigger a prompt on modern macOS even when authorized.
+         */
+        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: false) { [weak self] _, error in
+            guard let self = self, let error = error else { return }
+            let nsErr = error as NSError
+            fputs("[dl165] ScreenCaptureKit authorization check failed (\(nsErr.domain) \(nsErr.code)): \(nsErr.localizedDescription)\n", stderr)
+            DispatchQueue.main.async {
+                if self.session == nil {
+                    self.statusHeaderItem?.title = "Enable Screen Recording in Settings & relaunch"
+                }
+            }
         }
 
         let wsCenter = NSWorkspace.shared.notificationCenter
@@ -100,10 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let menu = NSMenu()
-        let initialStatus = CGPreflightScreenCaptureAccess()
-            ? "Waiting for DisplayLink device…"
-            : "Enable Screen Recording in Settings & relaunch"
-        let statusLine = NSMenuItem(title: initialStatus, action: nil, keyEquivalent: "")
+        let statusLine = NSMenuItem(title: "Waiting for DisplayLink device…", action: nil, keyEquivalent: "")
         statusLine.isEnabled = false
         menu.addItem(statusLine)
 
