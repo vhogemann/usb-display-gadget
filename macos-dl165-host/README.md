@@ -96,6 +96,10 @@ Example targeting the Fire HD 10 **Test** mode (`1d6b:0165`) with verbose logs:
 | `AppIcon.icns` | ICNS | Classic skeuomorphic beige CRT + BSOD-blue USB application icon (16×16 to 512×512@2x) |
 | `build.sh` | Bash | Zero-dependency compiler, test runner, bundle assembler, and ad-hoc signer |
 
+## Current Limitations
+- **Single display only (for now):** `DL165Display.app` currently manages a single connected DisplayLink DL-1x5 device at a time. Multi-display support (multiple simultaneous adapters or tablets) is planned for a future update.
+- **USB 2.0 `DL-1x5` only:** Targets `DL-120` / `125` / `160` / `165` / `195` (`udl` protocol). USB 3.0 `DL-3xxx` / `4xxx` / `5xxx` / `6xxx` docks use a different protocol and are not supported.
+
 ## Troubleshooting
 - **`0 fps • 0.00 MiB/s` while connected:** Normal on a static desktop — `ScreenCaptureKit` only emits frames when pixels change. Move the cursor or drag a window onto the secondary display to see live updates.
 - **Repeated Screen Recording prompt after rebuilding:** Ad-hoc signatures bind TCC permission to the exact binary CDHash, so replacing an ad-hoc build invalidates the old grant. Run `tccutil reset ScreenCapture com.usbdisplay.dl165host` (or remove & re-add `DL165Display` in **System Settings → Privacy & Security → Screen Recording**) and relaunch. To preserve permissions across rebuilds, create a local self-signed codesigning certificate named `DL165Display Dev` in Keychain (picked up automatically by `build.sh`) or pass `DL165_CODESIGN_IDENTITY="<cert name>" ./macos-dl165-host/build.sh`.

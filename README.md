@@ -10,7 +10,7 @@ This repository also ships **[`DL165Display.app`](macos-dl165-host/README.md)**,
 | --- | --- | --- |
 | **Linux** (`5.13+`) | **GUD** (`1d50:614d`) or **DL-165** (`17e9:02ee`) | **None** (mainline `drm_gud` / `udl.ko`) |
 | **Windows 11** | **DL-165** (`17e9:02ee`) | **None** (native DisplayLink `11.5+` driver) |
-| **macOS 13+** (Apple Silicon & Intel) | **DL-165** (`17e9:02ee`) | **[`DL165Display.app`](macos-dl165-host/README.md)** (no kexts, no Homebrew, SIP stays enabled) |
+| **macOS 13+** (Apple Silicon & Intel) | **DL-165** (`17e9:02ee`) | **[`DL165Display.app`](macos-dl165-host/README.md)** (no kexts, no Homebrew, SIP stays enabled; single device for now) |
 
 ## Features
 - **Dual USB display protocols** — DisplayLink DL-165 (`udl`) and Generic USB Display (`gud`) with LZ4 compression in a single daemon and Android app.
